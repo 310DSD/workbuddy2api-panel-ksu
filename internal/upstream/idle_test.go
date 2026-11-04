@@ -1,8 +1,14 @@
 package upstream
 
 import (
+	"bufio"
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,3 +119,85 @@ func (r *oneByteReader) Read(p []byte) (int, error) {
 type nopCloserBody struct{ io.Reader }
 
 func (nopCloserBody) Close() error { return nil }
+
+// TestStreamConnReusedAfterDone 流读到 [DONE] 就关闭（StreamHint 的读法）后，连接必须
+// 回到池里复用：Close 先读掉 chunked 结束块，否则 Transport 每次都要重新 TCP+TLS——
+// 手机端这就是「每次都重新拨号、偶发 dial 超时」的放大器。
+func TestStreamConnReusedAfterDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, f := range []string{`data: {"choices":[{"delta":{"content":"hi"}}]}`, "data: [DONE]"} {
+			_, _ = io.WriteString(w, f+"\n\n")
+			w.(http.Flusher).Flush()
+		}
+		// 上游在 [DONE] 之后过一会儿才发 chunked 结束块：读者在这之前就已关闭。
+		time.Sleep(20 * time.Millisecond)
+	}))
+	defer srv.Close()
+	cl := &http.Client{Transport: newTransport()}
+	defer cl.CloseIdleConnections()
+
+	stream := func() (reused bool) {
+		ctx, cancel := context.WithCancel(context.Background())
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := monitorBody(resp.Body, time.Minute, cancel)
+		br := bufio.NewReader(body)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("没读到 [DONE]：%v", err)
+			}
+			if strings.TrimSpace(line) == "data: [DONE]" {
+				break
+			}
+		}
+		body.Close()
+		return reused
+	}
+	stream()
+	for i := 0; i < 3; i++ {
+		if !stream() {
+			t.Fatalf("第 %d 次流式请求没有复用连接（Close 未读掉流尾？）", i+2)
+		}
+	}
+}
+
+// TestCloseIdempotent Close 必须幂等：第二次不再读底流、不再取消。
+func TestCloseIdempotent(t *testing.T) {
+	src := &countingBody{}
+	b := monitorBody(src, time.Minute, func() {})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	firstReads := src.reads.Load()
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := src.reads.Load(); got != firstReads {
+		t.Fatalf("第二次 Close 又读了底流：reads %d → %d", firstReads, got)
+	}
+	if src.closes.Load() != 1 {
+		t.Fatalf("底流 Close 次数=%d want 1", src.closes.Load())
+	}
+}
+
+// countingBody 统计 Read/Close 次数（Close 幂等测试用）。
+type countingBody struct {
+	reads  atomic.Int64
+	closes atomic.Int64
+}
+
+func (c *countingBody) Read(p []byte) (int, error) {
+	c.reads.Add(1)
+	return 0, io.EOF
+}
+
+func (c *countingBody) Close() error {
+	c.closes.Add(1)
+	return nil
+}
