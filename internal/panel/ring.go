@@ -8,6 +8,7 @@ package panel
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,29 @@ type Ring struct {
 	mu      sync.Mutex
 	entries []LogEntry
 	cap     int
+	// store 全频道按天落盘（见 logstore.go）。nil = 未启用（纯内存）。
+	store *LogStore
+}
+
+// SetLogStore 挂上按天落盘存储，并用它回填最近日志。
+//
+// 回填来源取 store 而不是内存环：重启后「昨天的 chat 行」只有磁盘上有。
+func (r *Ring) SetLogStore(store *LogStore) error {
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	back := store.Backfill(0)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries = append(r.entries, back...)
+	if extra := len(r.entries) - r.cap; extra > 0 {
+		r.entries = r.entries[extra:]
+	}
+	sort.SliceStable(r.entries, func(i, j int) bool { return r.entries[i].TS.Before(r.entries[j].TS) })
+	return nil
 }
 
 // NewRing 构建容量为 capacity 的日志环（非正值回退 500）。
@@ -76,7 +100,12 @@ func (r *Ring) Write(p []byte) (int, error) {
 			continue
 		}
 		text := tsPrefixRe.ReplaceAllString(line, "")
-		r.entries = append(r.entries, LogEntry{TS: now, Ch: classifyLine(text), Text: text})
+		entry := LogEntry{TS: now, Ch: classifyLine(text), Text: text}
+		r.entries = append(r.entries, entry)
+		// 落盘在锁内做：与入环同一把锁保证「入环顺序 = 文件顺序」，并发日志不会倒序。
+		if r.store != nil {
+			r.store.Append(entry)
+		}
 	}
 	if extra := len(r.entries) - r.cap; extra > 0 {
 		copy(r.entries[0:r.cap], r.entries[extra:])

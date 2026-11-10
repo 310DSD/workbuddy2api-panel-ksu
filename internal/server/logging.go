@@ -90,6 +90,8 @@ func (s *chatStat) done() {
 	s.logged = true
 	logChatRowEx(s.ttfb, time.Since(s.start), s.model, s.mode, s.uid, s.nick, s.status, s.toks,
 		s.requestID, s.outcome, s.attempts, s.credit, s.hasCredit, s.clientIP, s.userAgent)
+	// 上游劣化滑窗采样（upstreamhealth.go）：只看真实流量时延/5xx，纯观测。
+	chatUpHealth.record(s.status, s.outcome, s.ttfb)
 }
 
 // chatStatsReader 在流式透传时抓取 SSE 末帧的 usage.completion_tokens 精确值，

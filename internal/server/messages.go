@@ -38,10 +38,11 @@ func (h *Handler) messagesWebsocketUnsupported(w http.ResponseWriter, r *http.Re
 
 // messages 处理 POST /v1/messages 与 POST /messages。
 func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
-	// 与 chat 主通道同口径：不做网关侧请求体上限（大上下文/多图由上游裁决）。
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "read body: "+err.Error())
+	// 与 chat 主通道同口径：入站 body 安全上限（server.max_payload_bytes，默认 64 MiB），
+	// 只当 OOM 护栏，不做大请求预拦截。
+	body, berr := h.readBody(w, r)
+	if berr != nil {
+		h.writeBodyError(w, berr, true)
 		return
 	}
 	chat, meta, err := messagesToChat(body)

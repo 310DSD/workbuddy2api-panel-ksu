@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// TruncationFinishReason 上游断流（既无 finish_reason 也无 data: [DONE]）补发的
+// 终态取值：与「模型因 max_tokens 提前中止」同义，客户端据此知道回答被截断，
+// 而不是把半截内容当成正常完成（responses 侧映射成 incomplete，messages 侧
+// 映射成 max_tokens）。
+const TruncationFinishReason = "length"
+
 // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
 // 用哨兵错误替代裸 fmt.Errorf：StreamHint 的调用方（handler 流式路径）需要区分
 // 「上游空流」与「客户端断连写失败」——空流是上游缺陷，应记 502 观测；写失败是
@@ -599,6 +605,32 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
+	// br 在下面才初始化，但写帧闭包要用它判断「上游缓冲是否已读空」→ 先声明。
+	var br *bufio.Reader
+	// flushIfDrained 只在**下一帧不在本地缓冲里**时才 flush。
+	//
+	// 上游把一条长回答按 token 切成上万帧、成批到达：每帧都 flush 就是每帧一次
+	// write 系统调用（线上 profile 里 Flush+syscall 占流式 CPU 近一半）。本地缓冲
+	// 里还有完整帧时立刻就会继续写，这次 flush 纯属浪费；只有缓冲读空（下一次读
+	// 会阻塞在 socket 上）才必须把已写内容推给客户端。缓冲里只剩半行（没有换行符）
+	// 也一样会阻塞，同样要 flush——否则上游若在此停顿，客户端会一直等一个已经
+	// 生成好的帧。
+	flushIfDrained := func() {
+		if fl == nil || br == nil {
+			return
+		}
+		switch n := br.Buffered(); {
+		case n == 0:
+			fl.Flush()
+		case n < 8192:
+			// 帧很小（~200B），缓冲还有 8KB 以上时必然含完整帧，不必扫。
+			// 注意跳过帧分隔的空行：只剩 "\n" + 半个 data 行时，下一帧并不完整，
+			// 必须 flush（否则上游在此停顿，客户端会干等一个已生成好的帧）。
+			if p, _ := br.Peek(n); !bytes.Contains(bytes.TrimLeft(p, "\r\n"), []byte("\n")) {
+				fl.Flush()
+			}
+		}
+	}
 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
@@ -627,14 +659,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	committed := !o.zeroGuard
 	visible := false      // 是否见过可见输出（正文/思考/工具分片）
 	zeroFinish := ""      // 最后一次见到的 finish_reason（零输出判据用）
+	finishSeen := false   // 是否已向客户端写出过 finish_reason（截断兜底判据）
 	zeroErrFrame := false // 是否见过上游 error 帧（有错误就交给既有错误路径）
 	direct := func(b []byte) error {
 		if _, werr := w.Write(b); werr != nil {
 			return werr
 		}
-		if fl != nil {
-			fl.Flush()
-		}
+		flushIfDrained()
 		return nil
 	}
 	// commit 提交攒下的字节（声明在 emit 之前：emit 的超限兜底要调用它）。
@@ -811,10 +842,15 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		//   - finish_reason 逐帧记录（收尾帧可能就是「零输出的收尾」）；
 		//   - 见到正文/思考/工具分片即 commit —— 此后零输出的可能性消失；
 		//   - 上游 error 帧同样 commit（错误必须让客户端看到，交给既有错误路径）。
-		if o.zeroGuard {
-			if fr := firstFinishReason(obj); fr != "" {
+		if fr := firstFinishReason(obj); fr != "" {
+			// finishSeen 与零输出守卫解耦：即使守卫关闭，也要知道本流是否已经
+			// 给过终态（截断兜底只在「一个终态都没发过」时补帧）。
+			finishSeen = true
+			if o.zeroGuard {
 				zeroFinish = fr
 			}
+		}
+		if o.zeroGuard {
 			if !visible && frameVisibleOutput(obj) {
 				visible = true
 			}
@@ -849,8 +885,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return 1, nil
 	}
 
-	br := bufio.NewReaderSize(r, 64*1024)
+	br = bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	upstreamDone := false // 上游显式发过 data: [DONE]
 readLoop:
 	for {
 		line, err := br.ReadString('\n')
@@ -859,6 +896,7 @@ readLoop:
 		case strings.HasPrefix(trimmed, "data: [DONE]"):
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
+			upstreamDone = true
 			break readLoop
 		case strings.HasPrefix(trimmed, "data: "):
 			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
@@ -908,6 +946,19 @@ readLoop:
 				return werr
 			}
 		}
+	}
+	// 截断兜底：上游既没给 finish_reason、也没发 data: [DONE] 就 EOF —— 这是上游
+	// 连接说到一半断了，不是正常收尾。此前这种流只会补一个 [DONE]：chat 客户端看到
+	// 「内容 + 正常结束」但 finish_reason 为空，responses 适配器更直接回 completed，
+	// Agent 侧表现就是「说到一半停了、也不报错」。这里补一帧截断终态，让三端各自
+	// 映射成「被截断」而不是「成功」。只在本层一个终态都没发过时补（否则两个
+	// finish_reason，后一个会洗掉前一个）。
+	if !upstreamDone && !finishSeen && !toolFinishSent && validFrames > 0 {
+		log.Printf("WARN: [upstream] stream 上游未给终态就结束（无 finish_reason、无 data: [DONE]，%d 个有效帧）→ 按截断收尾", validFrames)
+		if werr := writeChunk(finishOnlyFrame(map[string]any{}, TruncationFinishReason), ""); werr != nil {
+			return werr
+		}
+		finishSeen = true
 	}
 	// 零输出守卫（见 errZeroOutput）：一个可见字节都没写过、也没有上游 error 帧，
 	// 但有收尾帧且 finish_reason=length（或上游干脆没给 finish_reason）→ 这是

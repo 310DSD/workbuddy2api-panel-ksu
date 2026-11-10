@@ -79,6 +79,16 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
+	// 出站前最后一道形状检查，两条都是「不可自愈的 400」：
+	//   - 空 text 段（11151）：客户端重试只会重放同一段历史，换号也救不回来；
+	//   - reasoning 镜像：Kimi/GLM/MiniMax 等按 `reasoning` 读历史，只看
+	//     reasoning_content 的话它们的多轮一致性校验会挂。
+	// 位置必须在 repack/cleanup 之后：那两步会把字符串 content 挪到别的消息上，
+	// 先补位再挪动等于漏掉被挪过去的那一段。
+	if msgs, ok := obj["messages"].([]any); ok {
+		guardEmptyTextParts(msgs)
+	}
+	mirrorUpstreamReasoning(obj)
 	if sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
@@ -291,8 +301,15 @@ func normalizeImageURL(obj map[string]any) {
 	}
 }
 
+// consoleSystemFallback 兜底 system 正文：只写行为约定，不写身份（issue #187）。
+//
+// 上游的判据只是「首条必须是 system」，正文不参与校验；写成「You are a helpful
+// assistant.」等于网关自己往对话里插一句身份声明，与客户端 harness 自带的人设
+// 并列时，模型会把它当成外部注入而拒绝执行。
+const consoleSystemFallback = "Follow the user's instructions and respond in the user's language."
+
 // ensureConsoleSystem global realm 兜底 system 注入（吸收 PR #45，防 console 域上游 code 11-128）：
-// 首条消息非 system 时在 messages 最前补一条 fallback system（"You are a helpful assistant."）。
+// 首条消息非 system 时在 messages 最前补一条 fallback system（只声明行为约定，不声明身份）。
 // 仅对 global 请求调用（CN 现状不动；即使首条就是 system 也不重复注入）。
 // body 不可解析时原样返回（与 prepareBody 语义一致：坏 body 不在这里二次错误化）。
 func ensureConsoleSystem(body []byte) []byte {
@@ -313,7 +330,7 @@ func ensureConsoleSystem(body []byte) []byte {
 			return body // 首条已是 system：不注入
 		}
 	}
-	obj["messages"] = append([]any{map[string]any{"role": "system", "content": "You are a helpful assistant."}}, msgs...)
+	obj["messages"] = append([]any{map[string]any{"role": "system", "content": consoleSystemFallback}}, msgs...)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body

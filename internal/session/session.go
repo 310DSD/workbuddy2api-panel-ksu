@@ -377,6 +377,26 @@ func hasUserIDKey(obj map[string]any) bool {
 	return strOrEmpty(obj["user_id"]) != ""
 }
 
+// DeriveCacheKey 强制按内容派生会话级键（system + 首条 user 的哈希），**不做
+// user_id 抑制**。用途有二：
+//   - 上游 prompt_cache_key 的会话段：只发 user_id 的客户端此前 convID 为空 →
+//     缓存键退化成「每账号一个常量槽」，同账号上多段对话互相覆盖前缀缓存；
+//   - 只发 user_id 的客户端的账号粘性键：内容哈希天然是**对话级**而非用户级，
+//     同一用户的并行对话首条 user 不同则键不同，照旧分散——anti-monopoly 契约
+//     想避免的「一个 user 全钉同一号」不会发生。
+//
+// 取不到用户文本（纯图片等）返回空串（安全降级：不粘、缓存不伪造）。
+func DeriveCacheKey(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	return deriveKey(obj)
+}
+
 // derivedKeyPrefix 派生键前缀，与显式会话 id 的命名空间隔离：
 // 即便客户端恰好传了形如 "d-<hex>" 的显式 id 也不至于与派生键混淆（显式 id 优先返回）。
 const derivedKeyPrefix = "d-"

@@ -63,6 +63,7 @@ if [ ! -f "$DATADIR/config.json" ]; then
     "timeout_seconds": 120,
     "header_timeout_seconds": 120,
     "idle_timeout_seconds": 300,
+    "restriction_hold_seconds": 1800,
     "user_agent": "",
     "client_version": "",
     "cli_version": "",

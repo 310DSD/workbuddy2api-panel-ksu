@@ -104,6 +104,7 @@ func main() {
 	p.SetReserveCredits(cfg.Pool.ReserveCredits)         // 保留积分（账号级保命线，默认 0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
+	p.SetStrategy(cfg.Pool.SelectionStrategy) // 选号策略（weighted/round_robin/sequential）
 
 	// 会话粘性路由（可配关闭）。
 	var sessRouter *session.Router
@@ -286,6 +287,20 @@ func main() {
 			return saveConfig(raw, *cfgPath, live, p, up, sch)
 		},
 	})
+	// 面板运行日志按天落盘（logging.panel_log_*）：内存环每频道仅 500 条，
+	// 一次长会话就能冲掉上午的行、重启归零；「昨天下午那波 429 从几点开始」
+	// 只能靠落盘回答。目录不可用时退回纯内存，不阻塞启动。
+	if cfg.Logging.PanelLogEnabled {
+		if ls := panel.NewLogStore(stateSibling(cfg.StateFile, "panel-logs"),
+			cfg.Logging.PanelLogRetentionDays, cfg.Logging.PanelLogMaxMB); ls != nil {
+			pn.SetLogStore(ls)
+			defer func() { _ = ls.Close() }()
+			log.Printf("[panel] 运行日志按天落盘: %s（保留 %d 天，上限 %d MiB）",
+				ls.Dir(), cfg.Logging.PanelLogRetentionDays, cfg.Logging.PanelLogMaxMB)
+		} else {
+			log.Printf("WARN: [panel] 运行日志落盘目录不可用，退回纯内存（检查 data 目录权限）")
+		}
+	}
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
 	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
 	sch.SetGrowthHook(pn.RunGrowthQueueOnce)
@@ -311,6 +326,10 @@ func main() {
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
 		// handler 侧第三道闸（global realm）：false（显式逃生门）时不列 global: 模型名。
 		GlobalEnabled: cfg.Global.Enabled,
+		// 入站 body 安全上限（server.max_payload_bytes，默认 64 MiB）与 11140
+		// 风控连坐暂停（upstream.restriction_hold_seconds，默认 1800s）。
+		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
+		RestrictionHold: cfg.RestrictionHoldDur,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -497,6 +516,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetReserveCredits(newCfg.Pool.ReserveCredits)         // 保留积分热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
+	p.SetStrategy(newCfg.Pool.SelectionStrategy)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.Reconfigure(
 		newCfg.Schedule.CheckinHours, newCfg.Schedule.TravelHours,

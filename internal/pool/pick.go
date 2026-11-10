@@ -200,29 +200,37 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		cands = cands[:5]
 	}
 	var e *entry
+	// 选号策略（见 strategy.go）：weighted 返回 nil 继续走既有加权随机路径；
+	// 轮询/顺序耗尽在 **candsAll**（不受 top5 截断）上选，否则环只有 5 个号，
+	// 「用完一个再用下一个」对第 6 个号永远不成立。
+	if picked := p.pickByStrategyLocked(candsAll, reqModel, realm, now); picked != nil {
+		e = picked
+	}
 	// 防并发撞号：在持锁内基于「上次选中时刻」过滤，但同一批并发 goroutine 会串行进入
 	// 本函数（写锁），每个进入者都把 lastUsed 置为 now —— 于是同一瞬间的第 2..N 个
 	// 进入者看到前一个账号 lastUsed==now（距今 0 < minPickGap），被自然挤向其他账号。
 	// 关键：lastUsed 在锁内赋值，使时间窗口判定在并发下可重入。
-	eligible := make([]*entry, 0, len(cands))
-	for _, c := range cands {
-		if now.Sub(c.lastUsed) >= minPickGap {
-			eligible = append(eligible, c)
-		}
-	}
-	if len(eligible) == 0 {
-		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
-		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
-		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
-		// candsAll[0] 导致集中。usedSeq 严格全序，与时间精度无关。
-		e = candsAll[0]
-		for _, c := range candsAll[1:] {
-			if c.usedSeq < e.usedSeq {
-				e = c
+	if e == nil {
+		eligible := make([]*entry, 0, len(cands))
+		for _, c := range cands {
+			if now.Sub(c.lastUsed) >= minPickGap {
+				eligible = append(eligible, c)
 			}
 		}
-	} else {
-		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集
+		if len(eligible) == 0 {
+			// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
+			// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
+			// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
+			// candsAll[0] 导致集中。usedSeq 严格全序，与时间精度无关。
+			e = candsAll[0]
+			for _, c := range candsAll[1:] {
+				if c.usedSeq < e.usedSeq {
+					e = c
+				}
+			}
+		} else {
+			e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集
+		}
 	}
 	if explored {
 		// 探索事件日志（可观测性）：选中号此时才确定，故在选中点打出。

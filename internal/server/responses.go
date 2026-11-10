@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,12 +44,11 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 
 // responses 处理 POST /v1/responses。
 func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
-	// 与 chat 主通道同口径：请求体不做网关侧上限（README/上游对齐口径），
-	// 超限类问题交由上游自然响应；此处不能比主通道更严，否则大上下文/多图请求
-	// 会在适配层被拒，表现为「同一个请求换个协议就失败」。
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
+	// 与 chat 主通道同口径：入站 body 安全上限（server.max_payload_bytes，默认 64 MiB），
+	// 只当 OOM 护栏；不能比主通道更严，否则大上下文/多图请求会在适配层被拒。
+	body, berr := h.readBody(w, r)
+	if berr != nil {
+		h.writeBodyError(w, berr, false)
 		return
 	}
 	chat, err := responsesToChat(body)
@@ -774,6 +774,13 @@ func (w *responsesWriter) closeTools() {
 	for _, idx := range w.x.toolOrder {
 		it := w.x.tools[idx]
 		if it == nil || it.closed || !it.added {
+			// 无名调用不是合法 item，丢弃。但**不能静默**：上游给了工具调用、
+			// 客户端一个都没收到，表现就是「模型说完一句就停」，而网关这层
+			// 一条日志都没有——排障时完全看不见。
+			if it != nil && !it.closed && !it.added && it.args.Len() > 0 {
+				log.Printf("WARN: [responses] 上游给了工具调用但缺函数名（idx=%d args=%dB）→ 丢弃，客户端只会看到正文",
+					idx, it.args.Len())
+			}
 			continue
 		}
 		args := it.args.String()

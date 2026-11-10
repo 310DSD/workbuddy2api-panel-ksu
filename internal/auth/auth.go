@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,11 @@ type Auth struct {
 	// 手写扁平形 auth 文件可直接写 "device_token": "..."；插件 OAuth 嵌套形
 	// 顶层 device_token 也会被解析（与桌面端共用状态文件的部署方式）。
 	DeviceToken string
+
+	// wbSealed 源文件里原本是 $wbEncrypted 信封的字段（"auth.accessToken" 形态）：
+	// SaveAtomic 回写时必须逐个复原成信封，否则刷新后的 token 会以明文覆盖掉
+	// 桌面端的加密文件。nil = 来源文件没加密。
+	wbSealed map[string]bool
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -234,6 +240,13 @@ func Parse(raw []byte) (*Auth, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("empty auth storage")
 	}
+	// 新版桌面端把 auth 字段换成 $wbEncrypted 信封（见 wbencrypted.go）。
+	// 解密后再按原两形态解析；未加密文件原样返回，不吃这条路径。
+	dec, sealed, err := decryptWBEncrypted(raw)
+	if err != nil {
+		return nil, err
+	}
+	raw = dec
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -300,7 +313,19 @@ func Parse(raw []byte) (*Auth, error) {
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
 	}
+	a.ExpiresAt = normalizeExpiresAt(a.ExpiresAt)
+	a.wbSealed = sealed
 	return &a, nil
+}
+
+// normalizeExpiresAt 把毫秒时间戳归一为秒：新版桌面端/部分导出会给 13 位毫秒，
+// 而全仓（token 过期判断、state 持久化）统一按 Unix 秒处理。1e12 秒是公元 33658 年，
+// 任何超过它的值只可能是毫秒。
+func normalizeExpiresAt(v int64) int64 {
+	if v > 1_000_000_000_000 {
+		return v / 1000
+	}
+	return v
 }
 
 // SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
@@ -334,6 +359,13 @@ func (a *Auth) SaveAtomic() error {
 	if a.DeviceToken != "" {
 		doc["device_token"] = a.DeviceToken
 	}
+	if len(a.wbSealed) > 0 {
+		// 来源文件是加密的：只把「读入时确实是信封」的字段重新封装（客户端封哪些
+		// 字段是它自己的契约：实测 expiresAt 保持明文，按固定清单封会让桌面端读不回来）。
+		if err := sealForSave(doc, a.wbSealed); err != nil {
+			return err
+		}
+	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -363,8 +395,24 @@ func LoadDir(dir string) ([]*Auth, error) {
 	if err != nil {
 		return nil, err
 	}
-	// seenUID 重复 UID 检测：同 UID 出现在多个文件时（双 realm 同名 UID 概率近零）
-	// 打 WARN 告警含两文件路径，由「后载入者胜出」保持现状行为（不改变加载结果）。
+	// 同一 uid 出现在多个文件时（实测成因：同一个号的个人版与企业版 uid 完全相同，
+	// 企业版只是 type→ultimate + 多一个 enterpriseId；客户端还会写
+	// <name>.<ts>.<pid>.<uuid>.info 轮转备份），池里只有一个槽位、**后载入者胜出**。
+	// 若按 glob 字典序载入，陈旧备份可能排在后面胜出 → 表现为那个账号 token 失效。
+	// 改为按 mtime 升序：最新凭证最后进池。
+	sort.SliceStable(files, func(i, j int) bool {
+		ai, aerr := os.Stat(files[i])
+		bj, berr := os.Stat(files[j])
+		if aerr != nil || berr != nil {
+			return files[i] < files[j]
+		}
+		if ai.ModTime().Equal(bj.ModTime()) {
+			return files[i] < files[j]
+		}
+		return ai.ModTime().Before(bj.ModTime())
+	})
+	// seenUID 重复 UID 检测：同 UID 出现在多个文件时打 WARN 告警含两文件路径，
+	// 由「后载入者（mtime 最新）胜出」保持现状行为（不改变加载结果）。
 	seenUID := make(map[string]string, len(files))
 	var out []*Auth
 	for _, f := range files {
@@ -378,7 +426,7 @@ func LoadDir(dir string) ([]*Auth, error) {
 		}
 		a.FilePath = f
 		if prev, ok := seenUID[a.UID]; ok {
-			log.Printf("WARN: uid %s duplicated across %s and %s — 后者覆盖（不同 realm 同名 UID？）",
+			log.Printf("WARN: uid %s duplicated across %s and %s — 按 mtime 最新者胜出（个人版/企业版同 uid 或轮转备份）",
 				logfmt.Label(a.UID, a.Nickname), prev, f)
 		}
 		seenUID[a.UID] = f

@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"sync"
@@ -74,6 +74,13 @@ type Config struct {
 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
 	// 保持为空，归档与面板都不出现来源信息。
 	RecordClientInfo bool
+
+	// MaxPayloadBytes 入站请求体安全上限（字节，server.max_payload_bytes，默认 64MiB）。
+	// 只挡「大到能把进程读死」的上传，不做大请求预拦截（见 bodylimit.go）。启动时读取。
+	MaxPayloadBytes int64
+	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
+	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。启动时读取。
+	RestrictionHold time.Duration
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -121,6 +128,8 @@ type Handler struct {
 	// timeouts 出站超时分类计数（进程内，/status 观测）：手机端 503 排障时
 	// 一眼分清「连不上（dial/tls）」与「上游不回包（header）/流停滞（idle）」。
 	timeouts timeoutStats
+	// restrict 11140 风控连坐保护（restrict.go）：同一窗口内多个账号被限制就全池暂停。
+	restrict restrictionGate
 }
 
 // NewHandler 构建 handler。
@@ -559,13 +568,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
-	// 请求体无大小上限（max_body_mb 已移除，对齐上游）：完整读入，超限类问题交由
-	// 上游自然返回错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断
-	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
-	// 读 body 出错就地 400，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
+	// 11140 风控连坐暂停（restrict.go）：同一窗口里已经有多个账号被上游判「异常行为」，
+	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
+	if d := h.restrict.remaining(); d > 0 {
+		secs := int(d.Seconds() + 0.999)
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+		return
+	}
+	// 入站请求体安全上限（server.max_payload_bytes，默认 64 MiB）：不是大请求预拦截，
+	// 只挡「大到能把进程读死」的上传（手机 2GB 内存尤其重要）。超限先排空有限字节
+	// 再回 413，避免 net/http 直接关连接、客户端只看到 connection reset。
+	body, berr := h.readBody(w, r)
+	if berr != nil {
+		h.writeBodyError(w, berr, false)
 		return
 	}
 	var peek struct {
@@ -634,11 +652,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
 	sessKey := session.ExtractKey(body)
+	// bindKey 账号粘性键：显式会话键优先；只发 user_id 的客户端（ExtractKey 的
+	// anti-monopoly 闸返回空）用**内容派生键**。上游前缀缓存按账号隔离，不粘号
+	// 就是每轮全量 miss（实测同一份 3.6k body 连发两次：落两个不同账号、
+	// miss 3634/3634；带会话键时第二轮命中 3456/3634）。派生键是 system+首条
+	// user 的哈希，天然是对话级而非用户级——同一用户的并行对话首条 user 不同
+	// 则键不同，照旧分散，不会复活 user 维度粘性。
+	bindKey := sessKey
+	if bindKey == "" {
+		bindKey = session.DeriveCacheKey(body)
+	}
 	stickyUID := ""
-	if h.cfg.Session != nil && sessKey != "" {
+	if h.cfg.Session != nil && bindKey != "" {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
-		if uid, ok := h.cfg.Session.ResolveForModel(sessKey, peek.Model); ok {
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, peek.Model); ok {
 			stickyUID = uid
 		}
 	}
@@ -672,7 +700,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
 		if stickyUID != "" {
-			h.cfg.Session.Unbind(sessKey)
+			h.cfg.Session.Unbind(bindKey)
 			stickyUID = ""
 		}
 	}
@@ -798,6 +826,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if convID == "" {
 		convID = sessKey
 	}
+	if convID == "" {
+		// 只发 user_id 的客户端：用内容派生键做 prompt_cache_key 的会话段，
+		// 否则同一账号上所有对话共用一个缓存槽、互相覆盖。
+		convID = bindKey
+	}
 	chatMeta := upstream.ChatMeta{ConversationID: convID}
 	if v := r.Header.Get("X-Conversation-Request-ID"); v != "" {
 		chatMeta.ConversationRequestID = v
@@ -921,17 +954,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					logfmt.Label(acct.UID, acct.Nickname), kind, elapsed.Round(time.Millisecond), terr)
 				break
 			}
-			// 网络层抖动：只换号，不喂熔断计数（传输层错误对连续失败连坐熔断过于严苛）。
-			// 连败兜底（issue #114）：喂连败计数——连不上上游是「不知道原因的失败」，
-			// 连败 N 次临时出池，单次/偶发不罚（NoteFailures 内部达阈才动作）。
-			// 上游 client 已打 transport error 日志。
+			// 网络层抖动：**记在出口上，不记在账号上**（egress.go）。
+			// 走到这里的传输层失败只可能是直连路径（我们没有代理池），而直连出口
+			// 由本域全部账号共用：拨号/TLS/连接重置发生在上游看到这个号之前，不携带
+			// 「这个号坏了」的任何证据。旧口径按账号 NoteFailures 时，一次链路抖动
+			// 会顺着轮转逐个给被选中的号记连败——手机端切网/休眠场景下几轮请求就能
+			// 把整池喂到降权阈值，而链路只断了几秒。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = http.StatusServiceUnavailable
 			lastErr = terr
-			h.cfg.Pool.NoteFailures(acct.UID)
+			streak := h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
 			fail(acct.UID)
-			if !rotateBackoff(i, r.Context()) {
-				break // ctx 取消：终止轮转（传输层错误换号退避）
+			if streak >= egressGiveUpStreak {
+				// 链路连续失败：换号换不到别的链路，快速失败让客户端按自己的节奏重试。
+				lastErr = fmt.Errorf("%w: %v", errEgressDown, terr)
+				break
+			}
+			if !sleepCtx(r.Context(), egressBackoff(streak, egressBackoffBase)) {
+				break // ctx 取消：终止轮转（传输层错误换路退避）
 			}
 			continue
 		}
@@ -944,6 +984,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			} else {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+			}
+			// 11140 账号风控限制（中文「账号存在异常行为，已被限制使用」/ unusual activity）：
+			// 上游判的是设备/出口而不是单个账号，换号等于把下一个号也送进去（实测一次
+			// 任务 7 个号全封）。就地停手 + 禁用该号 + 喂全池暂停判定。
+			if upstream.IsRestricted(string(respBody)) {
+				h.cfg.Pool.Disable(acct.UID, "account restricted by upstream (11140 unusual activity); appeal in WorkBuddy")
+				h.restrict.note(acct.UID, h.cfg.RestrictionHold)
+				fail(acct.UID)
+				writeOpenAIErrorHint(w, http.StatusForbidden, "account_restricted",
+					"upstream restricted this account for unusual activity; do not rotate accounts or retry in a loop",
+					"request a review/appeal in WorkBuddy; retrying with other accounts during a restriction wave gets more of them banned")
+				st.status = http.StatusForbidden
+				st.outcome = reqlog.OutcomeHTTPError
+				return
 			}
 			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
 			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
@@ -1012,15 +1066,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// rotateBackoff 占用在途名额）。更要紧的是：继续轮转后末端会落到
 			// 「其余保持 503」，把确定失败的请求伪装成"账号不可用、稍后再试"，
 			// 客户端于是对必然失败的请求无限重试。立即透传上游原文回 400。
-			if kind == upstream.ErrBadParams {
+			// 请求级参数拒绝（11101 / 11151 空 text 段）：与 11115 / 图片无效同一哲学——
+			// 同一 body 换任何账号都是同样的拒绝，轮转只会放大无效请求。立即透传
+			// 上游原文回 400（11151 的出站补位见 empty_text_part.go，这里只是兜底）。
+			if kind == upstream.ErrBadParams || kind == upstream.ErrEmptyContent {
+				code, fallback := "bad_params", "chat request body was rejected by upstream"
+				if kind == upstream.ErrEmptyContent {
+					code, fallback = "empty_content", "a message in the request history has empty content"
+				}
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
-					msg = "chat request body was rejected by upstream"
+					msg = fallback
 				}
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "bad_params", msg,
-					h.hintOf(upstream.ErrBadParams, string(respBody), bareModel, reqHasImage, uerr))
+				writeOpenAIErrorHint(w, http.StatusBadRequest, code, msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
 				return
@@ -1028,6 +1089,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
+			if kind == upstream.ErrUpstreamBusy {
+				// 排队满 / 供应商过载：与账号健康无关（实测跨多个不同账号同时出现）。
+				// 不轮转——换号撞的是同一个 provider，白耗在途名额；更重要的是
+				// **保留会话粘性**（fail 会 Unbind）：上游 prompt cache 按账号隔离，
+				// 换号会让下一跳的前缀缓存从零重建（同号 97–99% vs 换号 0–12%）。
+				// 只释放租约，直接终止轮转，末端回 429 + Retry-After。
+				releaseHeld()
+				break
+			}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
@@ -1118,8 +1188,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeInterrupted
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+				if bindKey != "" && h.cfg.Session != nil {
+					h.cfg.Session.Bind(bindKey, acct.UID)
 				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
@@ -1130,8 +1200,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 				// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 				// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+				if bindKey != "" && h.cfg.Session != nil {
+					h.cfg.Session.Bind(bindKey, acct.UID)
 				}
 			}
 			credit, hasCredit := stats.Credit()
@@ -1227,8 +1297,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
 		h.cfg.Pool.NoteSuccess(acct.UID)
 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-		if sessKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(sessKey, acct.UID)
+		if bindKey != "" && h.cfg.Session != nil {
+			h.cfg.Session.Bind(bindKey, acct.UID)
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {
@@ -1271,9 +1341,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		kind, elapsed := h.timeouts.last()
 		msg = upstreamTimeoutMessage(kind, elapsed)
 	}
+	// 出口断链：与「超时」「没有可用账号」都区分开——网关没有罚任何账号，问题在
+	// 本机到上游的网络路径。Retry-After 让客户端按秒级节奏退避，而不是立刻重打。
+	if errors.Is(lastErr, errEgressDown) {
+		code = "upstream_network"
+		w.Header().Set("Retry-After", "5")
+		msg = "upstream connection failed repeatedly at the network egress (dial/TLS/reset); no account was penalized — this is a local network path problem, retry after a short backoff"
+	}
 	// gateway_hint（末端透传）：上游错误按 Kind + 原文 + 请求形态判定；本地调度类
 	// 错误（无上游原文）固定 no_healthy_account hint。
 	hint := upstream.NoHealthyAccountHint()
+	if errors.Is(lastErr, errEgressDown) {
+		hint = "network_egress: the direct egress to upstream failed repeatedly (dial/TLS/reset). " +
+			"Check the phone's network/DNS/proxy, then retry; the gateway deliberately did not penalize any account."
+	}
 	// 超时用**超时专属** hint：手机端 503 最常见的是连接层超时，套用
 	// 「no healthy account / 检查账号池」会把排障方向带偏（实测反馈）。
 	if errors.Is(lastErr, errUpstreamTimeout) {
@@ -1291,6 +1372,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 			code = "rate_limit_exceeded"
 			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
+		case upstream.ErrUpstreamBusy:
+			// 模型供应商/排队容量：429 + Retry-After（上游明示优先，缺省 5s）。
+			// 用 429 而不是 503：503 会让 Codex/WorkBuddy 直接中断任务，429 是
+			// 标准的「稍后重试」语义，客户端会按 Retry-After 退避。
+			status = http.StatusTooManyRequests
+			code = "upstream_busy"
+			msg = "upstream model provider is busy (queue full / temporarily unavailable); retry after the indicated delay"
+			if ue.RetryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(int(ue.RetryAfter.Seconds()+0.5)))
+			} else {
+				w.Header().Set("Retry-After", "5")
+			}
 		case upstream.ErrWafBlock:
 			if h.wafIP.active() {
 				// IP 级拦截措辞（fail-fast 终止路径）：网关出口 IP 被 WAF 拦截、
@@ -1413,6 +1506,18 @@ func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) 
 // ctx 取消（客户端断连/优雅停机）返回 false——调用方立即终止轮转（客户端已走，
 // 换号重试无意义）。退避是「换号前歇一下」让上游频控窗口滑过；正常单号请求
 // （首次成功）不经过本函数，零开销。
+// egressKey 这次传输层失败该记到哪个出口上。
+//
+// 键 = "direct:" + 域：cn 与 global 是不同的上游域名与网络环境，共用一条阶梯会让
+// 一个域的抖动压住另一个域刚恢复的那几秒。我们没有代理池，所以不需要节点身份。
+func egressKey(a *auth.Auth) string {
+	realm := "cn"
+	if a != nil && a.Realm() != "" {
+		realm = a.Realm()
+	}
+	return "direct:" + realm
+}
+
 func rotateBackoff(i int, ctx context.Context) bool {
 	d := backoffAfter(i)
 	if d <= 0 {
@@ -1427,6 +1532,10 @@ func rotateBackoff(i int, ctx context.Context) bool {
 
 // errUpstreamTimeout 上游超时的哨兵：末端出口据此给出与「没号可用」可区分的文案。
 var errUpstreamTimeout = errors.New("upstream timeout")
+
+// errEgressDown 出口连续传输层失败（链路断）的哨兵：末端出口给出网络型文案，
+// 与「没号可用」「上游超时」区分开。
+var errEgressDown = errors.New("upstream egress unavailable")
 
 // isUpstreamTimeout 判断这一跳的失败是否属于「上游超时 / 停滞」。超时不是账号的
 // 问题，换号注定白换（同一份请求撞同一个慢上游），必须止损：不轮转、不罚号。
@@ -1470,6 +1579,9 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 //     换任何号都会得到相同的解析错误）。零动作（不冷却/不熔断/不 NoteError、
 //     不喂连败），chatCompletions 已直接透传原文返回不轮转。
 //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让。
+//   - ErrUpstreamBusy → 6020/6021 排队满 / 11134 供应商过载：通道级容量现象，
+//     与账号健康无关。零动作（不冷却/不熔断/不 NoteError/不喂连败）；调用方已
+//     直接终止轮转并保留粘性，末端回 429 + Retry-After。
 //   - ErrServer → NoteError：喂单一连续失败计数器 fails + 累计错误 errTotal，
 //     达到 breakerThreshold 触发熔断（指数退避）。
 //   - 其他（default：ErrClient/ErrNone）→ 只换号不罚（防雪崩），不喂熔断；ErrClient
@@ -1541,6 +1653,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			return
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
+	case upstream.ErrUpstreamBusy:
+		// 通道级容量现象，不是账号问题：零动作（调用方已 releaseHeld + break）。
 	case upstream.ErrServer:
 		// 5xx 上游故障：Classify 已把 ≥500 判为 ErrServer，在此喂熔断计数（不再手写 status>=500）。
 		h.cfg.Pool.NoteError(uid)
@@ -1554,6 +1668,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrImageInvalid:
 		// 图片格式/数据无效：请求的问题不是账号的问题（同一 body 换任何号都会
 		// 得到相同解析错误）。零动作，chatCompletions 已 fail-fast 透传。
+	case upstream.ErrEmptyContent:
+		// 11151 空 text 段：请求内容的问题（历史里某个 text 段是空串/缺失），同一 body
+		// 换任何账号都是同样的拒绝。零动作（不冷却/不熔断/不 NoteError/不喂连败）；
+		// 出站前 empty_text_part.go 已补位，走到这里说明补位没覆盖该端点，
+		// chatCompletions 已 fail-fast 400 透传原文、终止轮转。
 	case upstream.ErrBadParams:
 		// 请求体解析失败（400 + Unmarshal chat params failed / 11101）：发给上游的 body
 		// 有问题（网关侧不再截断，均为客户端畸形 JSON）。换了账号照样 400，

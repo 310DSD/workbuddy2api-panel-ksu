@@ -935,6 +935,36 @@ if ($('reqOutcome')) $('reqOutcome').onchange = () => {
   renderRequestTable();
 };
 if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
+// 运行日志导出：带上 Bearer 头 fetch → blob 下载（不能直接用 <a download>，
+// 导出接口和其余面板 API 一样要求鉴权）。
+if ($('btnLogExport')) $('btnLogExport').onclick = async () => {
+  const btn = $('btnLogExport');
+  const days = ($('logExportRange') && $('logExportRange').value) || '3';
+  const h = {};
+  const k = localStorage.getItem(LS_KEY);
+  if (k) h['Authorization'] = 'Bearer ' + k;
+  btn.disabled = true;
+  try {
+    const r = await fetch('/panel/api/logs/export?days=' + encodeURIComponent(days), { headers: h });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || ('HTTP ' + r.status));
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'panel-logs-' + days + 'd.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (e) {
+    alert('导出失败：' + (e && e.message ? e.message : e));
+  } finally {
+    btn.disabled = false;
+  }
+};
 if ($('btnReqReload')) $('btnReqReload').onclick = loadLogs;
 // 时间范围：默认「全部历史」——请求记录页的历史行为就是"取最近 N 条"，
 // 加一个默认收窄的区间会让打开页面时看到的条数凭空变少。
@@ -986,7 +1016,7 @@ $('btnLogPin').onclick = () => {
 
 /* ── 配置 ─────────────────────────────────────────────────────────── */
 const CFG_MAP = {
-  listen: ['listen'], api_key: ['api_key'],
+  listen: ['listen'], api_key: ['api_key'], selection_strategy: ['pool', 'selection_strategy'],
   package_detail_limit: ['panel', 'package_detail_limit'],
   checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   travel_hours: ['schedule', 'travel_hours'], travel_enabled: ['schedule', 'travel_enabled'],

@@ -31,6 +31,7 @@ const (
 	ErrNone           ErrKind = iota // 成功
 	ErrHardCredit                    // 余额不足（402 或 body 关键词）→ 长冷却
 	ErrSoftRate                      // 429 软限流 → 短冷却
+	ErrUpstreamBusy                  // 6020/6021 排队满 / 11134 供应商过载 → 通道级忙，不罚号、不轮转、保留粘性
 	ErrSessionDead                   // 401 + 12153 offline session 失效 → 禁用
 	ErrNotFound                      // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
 	ErrServer                        // 5xx 上游故障
@@ -41,6 +42,7 @@ const (
 	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
 	ErrPromptTooLong                 // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrEmptyContent                  // 11151「a message has empty content」→ 请求内容级空段（出站已补位，这里兜底）：不罚号、不轮转，末端 400 透传原文
 	ErrClient                        // 其他 4xx / 业务错误
 )
 
@@ -50,6 +52,8 @@ func (k ErrKind) String() string {
 		return "hard_credit"
 	case ErrSoftRate:
 		return "soft_rate"
+	case ErrUpstreamBusy:
+		return "upstream_busy"
 	case ErrSessionDead:
 		return "session_dead"
 	case ErrNotFound:
@@ -70,6 +74,8 @@ func (k ErrKind) String() string {
 		return "image_invalid"
 	case ErrAccountFault:
 		return "account_fault"
+	case ErrEmptyContent:
+		return "empty_content"
 	case ErrClient:
 		return "client"
 	default:
@@ -351,6 +357,34 @@ var retryAfterHeaderCandidates = []string{"Retry-After", "Retry-After-Ms", "X-Ra
 // 与 pool 的 softRateMax 默认 2h 同量级。
 const retryAfterSanity = 2 * time.Hour
 
+// parseBusyRetryAfter 从排队/容量信封的 body 抽上游明示的重试等待（整数秒，
+// 超 600s 按异常值封顶）。两种形态：6020/6021 的 data.retry_after；11134 的
+// retry_policy.retry_after。头侧 Retry-After 仍优先（ParseRetryAfter 先跑）。
+func parseBusyRetryAfter(body []byte) (time.Duration, bool) {
+	var env struct {
+		Data struct {
+			RetryAfter int64 `json:"retry_after"`
+		} `json:"data"`
+		RetryPolicy struct {
+			RetryAfter int64 `json:"retry_after"`
+		} `json:"retry_policy"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return 0, false
+	}
+	secs := env.Data.RetryAfter
+	if secs <= 0 {
+		secs = env.RetryPolicy.RetryAfter
+	}
+	if secs <= 0 {
+		return 0, false
+	}
+	if secs > 600 {
+		secs = 600
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
 // ParseRetryAfter 从限流/拦截响应头解析上游明示的等待时长：
 // 依次尝试 Retry-After（整数秒）→ retry-after-ms（整数毫秒）→
 // x-ratelimit-reset（纯数字按 epoch 秒/毫秒推断；HTTP-Date 形态不支持——
@@ -512,6 +546,19 @@ func Classify(status int, body string) ErrKind {
 			return ErrAccountFault
 		}
 	}
+	// 11140 的中文风控限制文书（"账号存在异常行为，已被限制使用" / "unusual activity"）：
+	// 与英文 request illegal 同归账号级故障（restrict.go 的 IsRestricted 要求 code+文案
+	// 同时成立，不会误伤模型级限流）。调用方据此就地停手，不换号连坐。
+	if IsRestricted(body) {
+		return ErrAccountFault
+	}
+	// 6020/6021 排队满、11134「供应商暂时不可用」：模型/通道级容量现象，与账号
+	// 健康无关（实测跨多个不同账号同时出现）。必须判在 429/5xx 兜底之前，否则会
+	// 被当成软限流/上游故障，把整片健康号打进冷却。只认结构化业务码：msg 是 i18n
+	// 键或英文长文，按文案判会误伤。
+	if hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021") || hasBusinessCode(body, "11134") {
+		return ErrUpstreamBusy
+	}
 	// 14018 是明确的账号积分耗尽业务码。它必须先于通用 429 兜底，否则会被误判为
 	// 可自愈的软限流并在全池冷却时反复兜底选中（issue #175）。仅按结构化 code
 	// 判定；无该 code 的 "credits exhausted" 文案仍保持普通 429 的软限流语义。
@@ -572,6 +619,13 @@ func Classify(status int, body string) ErrKind {
 				return ErrImageInvalid
 			}
 		}
+	}
+	// 11151「a message has empty content」：空 text 段被上游判为硬 400。出站前
+	// empty_text_part.go 已经补位（含「字符串被当 parts 嗅探」那种），到这里说明
+	// 补位没覆盖的形态；但它是**同一请求的错**：换任何账号都会被同一处拒绝，
+	// 轮转只会白打整池并喂连败。只认结构化 code——文案可能出现在用户消息里。
+	if status == http.StatusBadRequest && hasBusinessCode(body, "11151") {
+		return ErrEmptyContent
 	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
 	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
@@ -1112,6 +1166,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 		if d, ok := ParseRetryAfter(resp.Header); ok {
 			ue.RetryAfter = d
+		} else if kind == ErrUpstreamBusy {
+			// 排队/容量信封把等待口径放在 body 而不是头（6020/6021 data.retry_after、
+			// 11134 retry_policy.retry_after）。
+			if d, ok := parseBusyRetryAfter(raw); ok {
+				ue.RetryAfter = d
+			}
 		}
 		return nil, resp.StatusCode, raw, ue
 	}

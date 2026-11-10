@@ -43,6 +43,15 @@ type Config struct {
 		// 关掉。关闭后 Event.ClientIP/UserAgent 保持为空，归档里不出现该字段。
 		// 热生效（经 livecfg 快照），无需重启。
 		RequestClientInfo bool `json:"request_client_info"`
+
+		// PanelLogEnabled 面板「运行日志」是否按天落盘，缺省 true。
+		// 内存环每频道只有 500 条，一次长会话就能把上午的行冲掉、重启归零；
+		// 落盘是纯增量文本（一天几 MB），代价远小于丢失事故现场。
+		PanelLogEnabled bool `json:"panel_log_enabled"`
+		// PanelLogRetentionDays 面板日志保留天数，缺省 7；<=0 回落默认。
+		PanelLogRetentionDays int `json:"panel_log_retention_days"`
+		// PanelLogMaxMB 面板日志总量上限（MiB，按天文件、单文件超限轮转），缺省 50。
+		PanelLogMaxMB int `json:"panel_log_max_mb"`
 	} `json:"logging"`
 
 	Server struct {
@@ -52,6 +61,12 @@ type Config struct {
 		// 400 "read body: ... i/o timeout"。缺省 "300s"；"0" = 不限制
 		//（慢速 body 可无限占用连接，自担风险）；改动需重启进程。
 		ReadTimeout string `json:"read_timeout"` // "300s"；"0" = 不限制
+
+		// MaxPayloadBytes 入站请求体安全上限（字节），缺省 67108864（64 MiB）。
+		// 这不是「大请求预拦截」：旧的 8 MB 紧上限因为多图/长会话被移除过。这里只挡
+		// 「大到能把进程读死」的上传（手机 2GB 内存尤其重要）。允许 8–512 MiB。
+		// 超限回 413（OpenAI / Anthropic 各自形状）。改动需重启进程。
+		MaxPayloadBytes int64 `json:"max_payload_bytes"`
 	} `json:"server"`
 
 	Cooldown struct {
@@ -129,6 +144,12 @@ type Config struct {
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// RestrictionHoldSeconds 11140 风控连坐的全池暂停时长（秒），缺省 1800。
+		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
+		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
+		// 内出现 2 个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
+		// 显式 0（或负）= 关掉全池暂停，只保留「命中即停手」。
+		RestrictionHoldSeconds *int `json:"restriction_hold_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
@@ -174,6 +195,10 @@ type Config struct {
 	} `json:"upstash"`
 
 	Pool struct {
+		// SelectionStrategy 选号策略：weighted（缺省，加权随机）/ round_robin（轮询）/
+		// sequential（顺序耗尽，当前号用到不可用才换）。只决定「同样合格的候选里选哪个」，
+		// 健康/冷却/在途/积分保底/成本分层全部先于它生效，无法绕过积分保护。热生效。
+		SelectionStrategy  string `json:"selection_strategy"`
 		MaxInFlight        int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
 		MaxInFlightGlobal  int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
 		BreakerThreshold   int    `json:"breaker_threshold"`    // 连续失败次数触发熔断，默认 3
@@ -236,6 +261,8 @@ type Config struct {
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// ServerReadTimeoutDur 解析后的入站请求读取上限（issue #100）；0 = 不限制。
 	ServerReadTimeoutDur time.Duration `json:"-"`
+	// RestrictionHoldDur 解析后的 11140 连坐暂停时长；0 = 只停手不暂停。
+	RestrictionHoldDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -249,9 +276,15 @@ func Default() *Config {
 	c.Cooldown.SoftRate = "600s"
 	c.Cooldown.SoftRateMax = "2h"
 	c.Server.ReadTimeout = "300s"
+	c.Server.MaxPayloadBytes = 64 << 20
+	hold := 1800
+	c.Upstream.RestrictionHoldSeconds = &hold
 	c.Panel.PackageDetailLimit = 5
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
+	c.Logging.PanelLogEnabled = true
+	c.Logging.PanelLogRetentionDays = 7
+	c.Logging.PanelLogMaxMB = 50
 	c.Logging.RequestArchiveMaxMB = 100
 	// 缺省 true 靠显式赋值实现（同 Schedule 开关）：JSON 里键缺席时字段保留此值，
 	// 只有显式 false 才关闭来源记录。
@@ -477,6 +510,20 @@ func (c *Config) normalize() error {
 	}
 	if c.ServerReadTimeoutDur, err = time.ParseDuration(c.Server.ReadTimeout); err != nil {
 		return fmt.Errorf("server.read_timeout: %w", err)
+	}
+	if c.Server.MaxPayloadBytes == 0 {
+		c.Server.MaxPayloadBytes = 64 << 20
+	}
+	if c.Server.MaxPayloadBytes < 8<<20 || c.Server.MaxPayloadBytes > 512<<20 {
+		return fmt.Errorf("server.max_payload_bytes: %d 超出允许范围（8–512 MiB）", c.Server.MaxPayloadBytes)
+	}
+	c.RestrictionHoldDur = 1800 * time.Second
+	if c.Upstream.RestrictionHoldSeconds != nil {
+		if *c.Upstream.RestrictionHoldSeconds < 0 {
+			c.RestrictionHoldDur = 0
+		} else {
+			c.RestrictionHoldDur = time.Duration(*c.Upstream.RestrictionHoldSeconds) * time.Second
+		}
 	}
 	if c.ServerReadTimeoutDur < 0 {
 		return fmt.Errorf("server.read_timeout: 负时长 %q 无意义", c.Server.ReadTimeout)

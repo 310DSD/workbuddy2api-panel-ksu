@@ -1196,6 +1196,13 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">保留积分</span>
                 <input name="reserve_credits" type="number" min="0" placeholder="10">
                 <span class="hint">余额低于此值整号停止接单（含未知价模型，免费档除外），避免余额归零触发上游短信；0 关闭</span></label>
+              <label class="fld"><span class="lb">选号策略</span>
+                <select name="selection_strategy">
+                  <option value="weighted">加权随机（默认）</option>
+                  <option value="round_robin">轮询（每次换下一个）</option>
+                  <option value="sequential">顺序耗尽（用完一个再下一个）</option>
+                </select>
+                <span class="hint">只决定「同样合格的候选里选哪个」；健康/冷却/在途/积分保底全部先于它生效</span></label>
               <label class="fld"><span class="lb">快过期路由窗口</span>
                 <input name="expiring_soon" placeholder="168h">
                 <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>
@@ -1321,6 +1328,12 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button class="xs chip" data-ch="sys">系统</button>
           </span>
           <span class="note" id="logNote">最近 500 行</span>
+          <select class="xs" id="logExportRange" title="导出区间">
+            <option value="1">今天</option>
+            <option value="3" selected>近 3 天</option>
+            <option value="7">近 7 天</option>
+          </select>
+          <button class="xs" id="btnLogExport">导出 ZIP</button>
           <button class="xs" id="btnLogPin">自动滚动：开</button>
         </header>
         <pre id="logBox"></pre>

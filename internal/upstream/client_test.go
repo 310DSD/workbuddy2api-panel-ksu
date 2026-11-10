@@ -27,6 +27,11 @@ func TestClassify(t *testing.T) {
 		{200, `{"code":10001,"msg":"积分不足，请充值"}`, ErrHardCredit},
 		{400, `{"code":1,"msg":"额度用尽"}`, ErrHardCredit},
 		{429, ``, ErrSoftRate},
+		// 6020/6021 排队满、11134 供应商过载：通道级容量现象，不是账号问题，
+		// 不能落 429/5xx 兜底（否则整片健康号被冷却）。
+		{500, `{"code":11134,"msg":"the model provider is temporarily unavailable, please retry later","retry_policy":{"retry":true,"retry_after":8}}`, ErrUpstreamBusy},
+		{429, `{"code":6021,"msg":"queue.full"}`, ErrUpstreamBusy},
+		{429, `{"code":6020,"msg":"queue.waiting.title","data":{"queue_position":3,"retry_after":12}}`, ErrUpstreamBusy},
 		// 限流文案（issue #28）：状态码不是 429 时也必须识别为软限流，
 		// 否则账号不会被冷却，下次请求仍会被选中。
 		{200, `{"code":11140,"msg":"The model provider is rate-limiting requests. Please wait a moment and try again."}`, ErrSoftRate},
@@ -109,6 +114,11 @@ func TestClassify(t *testing.T) {
 		// 非 403 的无信封错误体不进 WAF 分类（WAF 判定绑定 403 形态）。
 		{400, `bad request`, ErrClient},
 		{429, ``, ErrSoftRate},
+		// 6020/6021 排队满、11134 供应商过载：通道级容量现象，不是账号问题，
+		// 不能落 429/5xx 兜底（否则整片健康号被冷却）。
+		{500, `{"code":11134,"msg":"the model provider is temporarily unavailable, please retry later","retry_policy":{"retry":true,"retry_after":8}}`, ErrUpstreamBusy},
+		{429, `{"code":6021,"msg":"queue.full"}`, ErrUpstreamBusy},
+		{429, `{"code":6020,"msg":"queue.waiting.title","data":{"queue_position":3,"retry_after":12}}`, ErrUpstreamBusy},
 	}
 	for _, c := range cases {
 		if got := Classify(c.status, c.body); got != c.want {
