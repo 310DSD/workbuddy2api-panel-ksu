@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -660,7 +661,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 则键不同，照旧分散，不会复活 user 维度粘性。
 	bindKey := sessKey
 	if bindKey == "" {
-		bindKey = session.DeriveCacheKey(body)
+		// 掺入 user_id（若有）的内容派生键：不同用户的首句相同也不会互钉。
+		bindKey = session.DeriveBindKey(body)
 	}
 	stickyUID := ""
 	if h.cfg.Session != nil && bindKey != "" {
@@ -828,8 +830,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if convID == "" {
 		// 只发 user_id 的客户端：用内容派生键做 prompt_cache_key 的会话段，
-		// 否则同一账号上所有对话共用一个缓存槽、互相覆盖。
-		convID = bindKey
+		// 否则同一账号上所有对话共用一个缓存槽、互相覆盖。缓存段保持内容级
+		//（不含 user_id），账号隔离由 buildCacheKey 的 uid 段负责。
+		convID = session.DeriveCacheKey(body)
 	}
 	chatMeta := upstream.ChatMeta{ConversationID: convID}
 	if v := r.Header.Get("X-Conversation-Request-ID"); v != "" {
@@ -901,9 +904,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				switch {
+				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead:
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
+				case isTransportError(err):
+					// refresh 的网络超时/连接重置不是账号健康问题：记出口，
+					// 不喂账号熔断（弱网下否则会把好号一个个熔断）。
+					h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
+				default:
 					h.cfg.Pool.NoteError(acct.UID)
 				}
 				fail(acct.UID)
@@ -962,12 +970,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 把整池喂到降权阈值，而链路只断了几秒。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = http.StatusServiceUnavailable
-			lastErr = terr
+			// 传输层失败都属出口问题：即使还没到 give-up 阈值（单账号池没有下一个
+			// 可换），末端也应回 upstream_network，而不是误导成「没有可用账号」。
+			lastErr = fmt.Errorf("%w: %v", errEgressDown, terr)
 			streak := h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
 			fail(acct.UID)
 			if streak >= egressGiveUpStreak {
 				// 链路连续失败：换号换不到别的链路，快速失败让客户端按自己的节奏重试。
-				lastErr = fmt.Errorf("%w: %v", errEgressDown, terr)
 				break
 			}
 			if !sleepCtx(r.Context(), egressBackoff(streak, egressBackoffBase)) {
@@ -978,6 +987,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if status >= 400 {
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = status
+			// 上游真实 5xx 才计入劣化告警；本地池空/超时/断链的 503 不算。
+			st.upstream5xx = status >= 500
 			var kind upstream.ErrKind
 			if uerr != nil {
 				kind = uerr.Kind
@@ -1187,6 +1198,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
 				st.outcome = reqlog.OutcomeInterrupted
 				h.cfg.Pool.NoteSuccess(acct.UID)
+				h.cfg.Pool.NoteEgressSuccess(egressKey(acct))
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 				if bindKey != "" && h.cfg.Session != nil {
 					h.cfg.Session.Bind(bindKey, acct.UID)
@@ -1195,6 +1207,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
 				st.outcome = reqlog.OutcomeSuccess
 				h.cfg.Pool.NoteSuccess(acct.UID)
+				h.cfg.Pool.NoteEgressSuccess(egressKey(acct))
 				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
@@ -1296,6 +1309,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.toks = completionTokens(resp)
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
 		h.cfg.Pool.NoteSuccess(acct.UID)
+		h.cfg.Pool.NoteEgressSuccess(egressKey(acct))
 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 		if bindKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Bind(bindKey, acct.UID)
@@ -1373,6 +1387,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			code = "rate_limit_exceeded"
 			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
 		case upstream.ErrUpstreamBusy:
+			hint = "upstream_busy: model provider queue/overload; wait for Retry-After and retry — switching accounts does not help (same provider)"
 			// 模型供应商/排队容量：429 + Retry-After（上游明示优先，缺省 5s）。
 			// 用 429 而不是 503：503 会让 Codex/WorkBuddy 直接中断任务，429 是
 			// 标准的「稍后重试」语义，客户端会按 Retry-After 退避。
@@ -1510,6 +1525,19 @@ func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) 
 //
 // 键 = "direct:" + 域：cn 与 global 是不同的上游域名与网络环境，共用一条阶梯会让
 // 一个域的抖动压住另一个域刚恢复的那几秒。我们没有代理池，所以不需要节点身份。
+// isTransportError 判断错误是否来自网络传输层（非上游业务响应）。
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	var ue *url.Error
+	return errors.As(err, &ue)
+}
+
 func egressKey(a *auth.Auth) string {
 	realm := "cn"
 	if a != nil && a.Realm() != "" {
@@ -1643,6 +1671,14 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, notFoundCooldown, "upstream 404")
 	case upstream.ErrAccountFault:
+		// 11140 的中文风控文书（"账号存在异常行为，已被限制使用" / "unusual activity"）：
+		// 与英文 request illegal 同判据、同处置——禁用该号 + 喂全池暂停判定。
+		// 非流式路径在 handler 的 status>=400 分支已先行拦截；这里覆盖流中 error 帧。
+		if upstream.IsRestricted(body) {
+			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 unusual activity); appeal in WorkBuddy")
+			h.restrict.note(uid, h.cfg.RestrictionHold)
+			return
+		}
 		// 账号级授权/配额故障按 msg 分野（口径与 Classify 的 accountFaultMarkers 一致）：
 		//   - "request illegal"（code 11140）→ 账号级**授权封禁**：硬禁用（Disable）。
 		//   - 14017（trial not activated）→ register 未完成，补完 register 后可能自愈，

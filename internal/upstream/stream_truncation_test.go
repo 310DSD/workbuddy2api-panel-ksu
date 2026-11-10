@@ -82,3 +82,25 @@ func TestStreamInterruptedToolFinishNoDoubleTerminal(t *testing.T) {
 		t.Fatalf("finish 帧数=%d last=%q want 1/%q", n, last, TruncationFinishReason)
 	}
 }
+
+// TestStreamMarkupSynthToolCallSingleTerminal 上游从正文还原出工具调用、但流在
+// [DONE]/finish 前断掉：只能有一个 finish=length 终态，不能再补 tool_calls 后再补
+// 一个 length（两个 finish_reason 会互相覆盖，客户端读到哪个都不对）。
+func TestStreamMarkupSynthToolCallSingleTerminal(t *testing.T) {
+	block := mkBlock(mkInvoke("read_file", mkParam("path", "/a")))
+	payload, _ := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{
+			"index": 0,
+			"delta": map[string]any{"content": block},
+		}},
+	})
+	stream := "data: " + string(payload) + "\n\n"
+	repair := NewMarkupRepair(map[string]bool{"read_file": true}, false)
+	rec := httptest.NewRecorder()
+	if err := StreamHint(rec, strings.NewReader(stream), nil, WithMarkupRepair(repair)); err != nil {
+		t.Fatalf("StreamHint err=%v", err)
+	}
+	if n, last := finishCount(sseFrames(rec.Body.String())); n != 1 || last != "tool_calls" {
+		t.Fatalf("finish 帧数=%d last=%q want 1/tool_calls（合成调用已有终态，不得再补 length）", n, last)
+	}
+}

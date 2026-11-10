@@ -43,6 +43,16 @@ if [ ! -f "$DATADIR/config.json" ]; then
   "api_key": "$KEY",
   "auth_dir": "/data/adb/wb2api/auths",
   "state_file": "/data/adb/wb2api/data/state.json",
+  "server": { "read_timeout": "300s", "max_payload_bytes": 67108864 },
+  "logging": {
+    "request_archive_enabled": true,
+    "request_retention_days": 7,
+    "request_archive_max_mb": 100,
+    "request_client_info": true,
+    "panel_log_enabled": true,
+    "panel_log_retention_days": 7,
+    "panel_log_max_mb": 50
+  },
   "cooldown": { "soft_rate": "600s", "soft_rate_max": "2h" },
   "schedule": {
     "checkin_hours": [9, 21],
@@ -76,6 +86,7 @@ if [ ! -f "$DATADIR/config.json" ]; then
   "prompt": { "mode": "passthrough", "file": "" },
   "upstash": { "url": "", "token": "" },
   "pool": {
+    "selection_strategy": "weighted",
     "max_in_flight": 3,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",

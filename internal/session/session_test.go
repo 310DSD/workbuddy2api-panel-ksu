@@ -377,3 +377,21 @@ func TestExtractKeyMultimodalContent(t *testing.T) {
 		t.Error("pure-image url changes must keep same derived key")
 	}
 }
+
+// TestDeriveBindKeySeparatesUsers 内容相同、user_id 不同的两个请求不得共用一个
+// 粘性键（否则「hi」「继续」这类高频首句会把多个用户钉到同一账号）。
+func TestDeriveBindKeySeparatesUsers(t *testing.T) {
+	a := DeriveBindKey([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"u1"}}`))
+	b := DeriveBindKey([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"u2"}}`))
+	if a == "" || b == "" {
+		t.Fatal("DeriveBindKey 不应为空")
+	}
+	if a == b {
+		t.Fatalf("不同 user_id 得到同一 bindKey=%q（会跨用户钉号）", a)
+	}
+	// 同一 user 的不同首句必须不同（仍是对话级）。
+	c := DeriveBindKey([]byte(`{"model":"m","messages":[{"role":"user","content":"another"}],"metadata":{"user_id":"u1"}}`))
+	if a == c {
+		t.Fatal("同一 user 的不同对话不应共用 bindKey")
+	}
+}

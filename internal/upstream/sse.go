@@ -619,16 +619,18 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if fl == nil || br == nil {
 			return
 		}
-		switch n := br.Buffered(); {
-		case n == 0:
+		n := br.Buffered()
+		if n == 0 {
 			fl.Flush()
-		case n < 8192:
-			// 帧很小（~200B），缓冲还有 8KB 以上时必然含完整帧，不必扫。
-			// 注意跳过帧分隔的空行：只剩 "\n" + 半个 data 行时，下一帧并不完整，
-			// 必须 flush（否则上游在此停顿，客户端会干等一个已生成好的帧）。
-			if p, _ := br.Peek(n); !bytes.Contains(bytes.TrimLeft(p, "\r\n"), []byte("\n")) {
-				fl.Flush()
-			}
+			return
+		}
+		// 只有「缓冲里确实还有完整帧（空行分隔）」时才跳过 flush。不能因为 n 大
+		// 就假定有完整帧：大 tool args / 长正文帧被拆包时，缓冲区可能是一整段没有
+		// 换行的半帧——下一次 ReadString 会阻塞在 socket 上，此时必须把已写内容
+		// 推给客户端。扫描上限 64KB（bufio 容量），每帧一次 Contains 成本可忽略。
+		p, _ := br.Peek(n)
+		if !bytes.Contains(bytes.TrimLeft(p, "\r\n"), []byte("\n\n")) {
+			fl.Flush()
 		}
 	}
 
@@ -945,6 +947,7 @@ readLoop:
 			if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
 				return werr
 			}
+			toolFinishSent = true // 已发终态：截断兜底不得再补 length（会变成两个 finish）
 		}
 	}
 	// 截断兜底：上游既没给 finish_reason、也没发 data: [DONE] 就 EOF —— 这是上游

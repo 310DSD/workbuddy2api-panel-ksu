@@ -106,7 +106,6 @@ func (p *Pool) pickRoundRobinLocked(order []*entry, key string) *entry {
 	}
 	selected := order[next]
 	p.scheduling[key] = scheduleCursor{Strategy: StrategyRoundRobin, UID: selected.a.UID}
-	p.dirty.Store(true)
 	return selected
 }
 
@@ -127,7 +126,6 @@ func (p *Pool) pickSequentialLocked(order []*entry, key string) *entry {
 	for _, e := range order {
 		if cur.UID != "" && e.a.UID == cur.UID {
 			p.scheduling[key] = scheduleCursor{Strategy: StrategySequentialExhaust, UID: cur.UID}
-			p.dirty.Store(true)
 			return e
 		}
 	}
@@ -141,7 +139,6 @@ func (p *Pool) pickSequentialLocked(order []*entry, key string) *entry {
 		}
 	}
 	p.scheduling[key] = scheduleCursor{Strategy: StrategySequentialExhaust, UID: selected.a.UID}
-	p.dirty.Store(true)
 	return selected
 }
 
@@ -166,6 +163,12 @@ func (p *Pool) pickByStrategyLocked(cands []*entry, reqModel, realm string, now 
 	}
 	if selected == nil {
 		return nil
+	}
+	// 顺序耗尽的语义就是「当前号一直用到不可用」：minPickGap 是防惊群的墙钟
+	// 去重，不适用于它——刚用过的当前号仍然是「该用的号」，不能因为 100ms 内
+	// 连续两次请求就跳到下一个号。并发安全由 pick 的写锁保证。
+	if p.strategy == StrategySequentialExhaust {
+		return selected
 	}
 	// 防并发撞号：策略选中的号刚被别的 goroutine 用掉时（同一时钟刻度内），
 	// 在剩余候选里按同一策略再取一次。轮询本身就会打散，这里只兜住「并发同一

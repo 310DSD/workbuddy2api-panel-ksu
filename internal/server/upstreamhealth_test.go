@@ -24,13 +24,13 @@ func TestUpstreamHealthSlowRatioFires(t *testing.T) {
 	h := newTestHealth(&now)
 	// 10 条里 4 条 20s（其余 2s）：40% >= 30%，且样本数达到 minSample。
 	for i := 0; i < 6; i++ {
-		h.record(200, reqlog.OutcomeSuccess, 2*time.Second)
+		h.record(200, reqlog.OutcomeSuccess, 2*time.Second, false)
 	}
 	if h.lastWarn.IsZero() == false {
 		t.Fatal("样本不足阈值前不该告警")
 	}
 	for i := 0; i < 4; i++ {
-		h.record(200, reqlog.OutcomeSuccess, 20*time.Second)
+		h.record(200, reqlog.OutcomeSuccess, 20*time.Second, false)
 	}
 	if h.lastWarn.IsZero() {
 		t.Fatalf("慢请求 40%% 应告警（%s）", h.summary())
@@ -42,10 +42,10 @@ func TestUpstreamHealthFailRatioFires(t *testing.T) {
 	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
 	h := newTestHealth(&now)
 	for i := 0; i < 8; i++ {
-		h.record(200, reqlog.OutcomeSuccess, time.Second)
+		h.record(200, reqlog.OutcomeSuccess, time.Second, false)
 	}
 	for i := 0; i < 3; i++ {
-		h.record(502, reqlog.OutcomeHTTPError, 0)
+		h.record(502, reqlog.OutcomeHTTPError, 0, true)
 	}
 	if h.lastWarn.IsZero() {
 		t.Fatalf("11 条里 3 条 5xx 应告警（%s）", h.summary())
@@ -60,7 +60,7 @@ func TestUpstreamHealthIgnoresInterrupted(t *testing.T) {
 	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
 	h := newTestHealth(&now)
 	for i := 0; i < 20; i++ {
-		h.record(499, reqlog.OutcomeInterrupted, 0)
+		h.record(499, reqlog.OutcomeInterrupted, 0, false)
 	}
 	if len(h.samples) != 0 {
 		t.Fatalf("499 不该进样本，实际 %d 条", len(h.samples))
@@ -74,8 +74,8 @@ func TestUpstreamHealthIgnoresInterrupted(t *testing.T) {
 func TestUpstreamHealthNeedsMinSample(t *testing.T) {
 	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
 	h := newTestHealth(&now)
-	h.record(200, reqlog.OutcomeSuccess, 30*time.Second)
-	h.record(200, reqlog.OutcomeSuccess, 30*time.Second)
+	h.record(200, reqlog.OutcomeSuccess, 30*time.Second, false)
+	h.record(200, reqlog.OutcomeSuccess, 30*time.Second, false)
 	if !h.lastWarn.IsZero() {
 		t.Fatal("样本数 < upHealthMinSample 时不该告警")
 	}
@@ -87,7 +87,7 @@ func TestUpstreamHealthWarnSuppressed(t *testing.T) {
 	h := newTestHealth(&now)
 	fill := func() {
 		for i := 0; i < 10; i++ {
-			h.record(200, reqlog.OutcomeSuccess, 20*time.Second)
+			h.record(200, reqlog.OutcomeSuccess, 20*time.Second, false)
 		}
 	}
 	fill()
@@ -115,7 +115,7 @@ func TestUpstreamHealthWindowSlides(t *testing.T) {
 	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
 	h := newTestHealth(&now)
 	for i := 0; i < 10; i++ {
-		h.record(200, reqlog.OutcomeSuccess, 20*time.Second)
+		h.record(200, reqlog.OutcomeSuccess, 20*time.Second, false)
 	}
 	if h.lastWarn.IsZero() {
 		t.Fatal("应告警")
@@ -123,11 +123,24 @@ func TestUpstreamHealthWindowSlides(t *testing.T) {
 	// 时间推进到窗口之外，再灌入正常样本：慢样本必须被裁掉。
 	now = now.Add(upHealthWindow + time.Minute)
 	for i := 0; i < 10; i++ {
-		h.record(200, reqlog.OutcomeSuccess, 2*time.Second)
+		h.record(200, reqlog.OutcomeSuccess, 2*time.Second, false)
 	}
 	for _, s := range h.samples {
 		if s.ttfb >= upHealthSlowTTFB {
 			t.Fatalf("窗口外的慢样本未被裁掉: %+v", s)
 		}
+	}
+}
+
+// TestUpstreamHealthIgnoresLocal503 网关本地 503（池空/超时/断链）不是上游劣化，
+// 不得触发「upstream degraded」告警；只有上游真实 5xx（upstream5xx=true）才算。
+func TestUpstreamHealthIgnoresLocal503(t *testing.T) {
+	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
+	h := newTestHealth(&now)
+	for i := 0; i < 20; i++ {
+		h.record(503, reqlog.OutcomeHTTPError, 0, false)
+	}
+	if !h.lastWarn.IsZero() {
+		t.Fatalf("本地 503 不应告警：%s", h.summary())
 	}
 }

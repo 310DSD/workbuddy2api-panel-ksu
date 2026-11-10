@@ -67,6 +67,17 @@ func (p *Pool) NoteEgressFailure(key string, now time.Time) int {
 	return st.streak
 }
 
+// NoteEgressSuccess 该出口有一次成功：清零连续失败（链路已恢复）。
+// 不做「成功即清零」的全局判断——调用方必须确认这次成功走的就是这个出口。
+func (p *Pool) NoteEgressSuccess(key string) {
+	if key == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.egress, key)
+}
+
 // EgressStreak 该出口当前的连续失败次数；超过窗口未再失败则返回 0。
 func (p *Pool) EgressStreak(key string, now time.Time) int {
 	if key == "" {

@@ -50,7 +50,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	r2 := r.Clone(r.Context())
+	r2 := r.Clone(withSkipBodyLimit(r.Context()))
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
 	rw := newAnthropicWriter(w, meta.stream, modelBare(meta.model))

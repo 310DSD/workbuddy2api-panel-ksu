@@ -99,3 +99,19 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
+
+// TestStreamFlushesOnLargePartialLine 超过 8KB 的半帧同样必须 flush：不能因为
+// 缓冲字节数大就假定里面有完整帧（大 tool args 被拆包时正相反）。
+func TestStreamFlushesOnLargePartialLine(t *testing.T) {
+	full := `data: {"id":"c","choices":[{"index":0,"delta":{"content":"甲"}}]}` + "\n\n"
+	partial := `data: {"id":"c","choices":[{"index":0,"delta":{"content":"` + strings.Repeat("x", 20<<10)
+	rest := `"}}]}` + "\n\ndata: [DONE]\n\n"
+	w := &flushCounter{}
+	r := &chunkReader{chunks: []string{full + partial, rest}}
+	if err := Stream(w, r); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if w.flush == 0 {
+		t.Fatal("大半个帧边界处没有 flush：客户端会干等一个已生成好的帧")
+	}
+}

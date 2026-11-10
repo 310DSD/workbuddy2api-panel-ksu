@@ -53,6 +53,7 @@ type chatStat struct {
 	status           int
 	requestID        string
 	outcome          string
+	upstream5xx      bool // 本次失败是否来自上游 5xx（区分网关本地 503）
 	attempts         int
 	credit           float64
 	hasCredit        bool
@@ -91,7 +92,7 @@ func (s *chatStat) done() {
 	logChatRowEx(s.ttfb, time.Since(s.start), s.model, s.mode, s.uid, s.nick, s.status, s.toks,
 		s.requestID, s.outcome, s.attempts, s.credit, s.hasCredit, s.clientIP, s.userAgent)
 	// 上游劣化滑窗采样（upstreamhealth.go）：只看真实流量时延/5xx，纯观测。
-	chatUpHealth.record(s.status, s.outcome, s.ttfb)
+	chatUpHealth.record(s.status, s.outcome, s.ttfb, s.upstream5xx)
 }
 
 // chatStatsReader 在流式透传时抓取 SSE 末帧的 usage.completion_tokens 精确值，

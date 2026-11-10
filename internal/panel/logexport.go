@@ -53,7 +53,9 @@ func (p *Panel) logsExportHandler(w http.ResponseWriter, r *http.Request) {
 		if maxDays := store.retentionDays; maxDays > 0 && days > maxDays {
 			days = maxDays
 		}
-		from = now.AddDate(0, 0, -days)
+		// 「今天/近 3 天」按自然日：从 N-1 天前的 00:00 起（含今天），不是 now-24h*days。
+		startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, cst.Loc)
+		from = startOfToday.AddDate(0, 0, -(days - 1))
 	}
 	if raw := strings.TrimSpace(q.Get("from")); raw != "" {
 		t, err := time.Parse(time.RFC3339, raw)
@@ -87,13 +89,15 @@ func (p *Panel) logsExportHandler(w http.ResponseWriter, r *http.Request) {
 		tmp.Close()
 		os.Remove(tmp.Name())
 	}()
-	files, err := store.Export(tmp, from, to)
+	_, rows, err := store.Export(tmp, from, to)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "打包日志: "+err.Error())
 		return
 	}
-	if files == 0 {
+	if rows == 0 {
 		// 空区间给明确答复，而不是一个只有空目录的 zip——后者会被当成"导出成功但没内容"。
+		// 必须按**实际写入行数**判，不能按「命中文件数」：同一自然日的文件存在但区间内
+		// 一行都没有时，前者是 0、后者是 1。
 		writeErr(w, http.StatusNotFound, "该区间没有落盘日志（可能是保留期外，或落盘刚启用）")
 		return
 	}

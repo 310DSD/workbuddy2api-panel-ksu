@@ -76,12 +76,14 @@ func (u *upHealth) clock() time.Time {
 //
 // 499 / interrupted 一律丢弃：那是调用方走了，既不代表上游快也不代表上游坏；
 // 混进来会同时污染两个比例——用户随手点个停止就能把告警打出来。
-func (u *upHealth) record(status int, outcome string, ttfb time.Duration) {
+func (u *upHealth) record(status int, outcome string, ttfb time.Duration, upstream5xx bool) {
 	if outcome == reqlog.OutcomeInterrupted || status == 499 || status == 0 {
 		return
 	}
 	okSample := status >= 200 && status < 300 && ttfb > 0
-	fail := status >= 500
+	// 只统计**上游返回的 5xx**。网关本地产生的 503（池空/超时/出口断链）也会
+	// 走 outcome=http_error，若按 status>=500 统计，连续本地失败会误报「上游劣化」。
+	fail := upstream5xx
 	if !okSample && !fail {
 		return
 	}

@@ -152,3 +152,18 @@ func TestNormalizeStrategy(t *testing.T) {
 		}
 	}
 }
+
+// TestSequentialHoldsUnderRapidPicks 连续两次（<minPickGap）Pick 仍应选同一个号：
+// 顺序耗尽的语义是「用完一个再下一个」，防惊群的时间窗不能把它变成轮询。
+func TestSequentialHoldsUnderRapidPicks(t *testing.T) {
+	p := strategyPool(t, "u1", "u2")
+	p.SetStrategy(StrategySequentialExhaust)
+	first := p.Pick()
+	if first == nil {
+		t.Fatal("first pick nil")
+	}
+	second := p.Pick()
+	if second == nil || second.UID != first.UID {
+		t.Fatalf("rapid picks = %v then %v want same account（sequential 不得因 minPickGap 跳号）", first.UID, second)
+	}
+}

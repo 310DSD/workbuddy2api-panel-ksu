@@ -519,11 +519,20 @@ func (c *Config) normalize() error {
 	}
 	c.RestrictionHoldDur = 1800 * time.Second
 	if c.Upstream.RestrictionHoldSeconds != nil {
-		if *c.Upstream.RestrictionHoldSeconds < 0 {
+		v := *c.Upstream.RestrictionHoldSeconds
+		if v < 0 {
 			c.RestrictionHoldDur = 0
+		} else if v > 86400 {
+			return fmt.Errorf("upstream.restriction_hold_seconds: %d 超出允许范围（0–86400）", v)
 		} else {
-			c.RestrictionHoldDur = time.Duration(*c.Upstream.RestrictionHoldSeconds) * time.Second
+			c.RestrictionHoldDur = time.Duration(v) * time.Second
 		}
+	}
+	if c.Logging.PanelLogRetentionDays < 0 || c.Logging.PanelLogRetentionDays > 365 {
+		return fmt.Errorf("logging.panel_log_retention_days: %d 超出允许范围（0–365）", c.Logging.PanelLogRetentionDays)
+	}
+	if c.Logging.PanelLogMaxMB < 0 || c.Logging.PanelLogMaxMB > 1024 {
+		return fmt.Errorf("logging.panel_log_max_mb: %d 超出允许范围（0–1024）", c.Logging.PanelLogMaxMB)
 	}
 	if c.ServerReadTimeoutDur < 0 {
 		return fmt.Errorf("server.read_timeout: 负时长 %q 无意义", c.Server.ReadTimeout)

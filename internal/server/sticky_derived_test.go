@@ -41,9 +41,9 @@ func TestStickyDerivedKeyForUserIDOnly(t *testing.T) {
 	if len(served) != 2 || served[0] != served[1] {
 		t.Fatalf("两轮应粘同一账号，实际 %v（只发 user_id 时旧实现每轮轮换）", served)
 	}
-	key := session.DeriveCacheKey([]byte(body))
+	key := session.DeriveBindKey([]byte(body))
 	if key == "" {
-		t.Fatal("DeriveCacheKey 不应为空")
+		t.Fatal("DeriveBindKey 不应为空")
 	}
 	st.mu.Lock()
 	bound := st.binds[key]

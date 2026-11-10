@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,6 +105,7 @@ func TestSaveAtomicKeepsEnvelopeForEncryptedSource(t *testing.T) {
 	a.FilePath = path
 	a.AccessToken = "at-refreshed"
 	a.RefreshToken = "rt-refreshed"
+	a.ExpiresAt = 1900000000 // 秒；源文件是毫秒，回写必须还原成毫秒
 	if err := a.SaveAtomic(); err != nil {
 		t.Fatalf("写回失败: %v", err)
 	}
@@ -127,6 +129,84 @@ func TestSaveAtomicKeepsEnvelopeForEncryptedSource(t *testing.T) {
 	}
 	if again.Nickname != "小凛" {
 		t.Fatalf("回写后的昵称读不回来: %q", again.Nickname)
+	}
+	if again.ExpiresAt != 1900000000 {
+		t.Fatalf("回写后的 expiresAt=%d want 1900000000", again.ExpiresAt)
+	}
+	// H1：源文件是毫秒，回写的明文也必须还是毫秒（否则桌面端读成 1970）。
+	dec, _, err := decryptWBEncrypted(saved)
+	if err != nil {
+		t.Fatalf("回写文件解不开: %v", err)
+	}
+	var savedDoc map[string]any
+	if err := json.Unmarshal(dec, &savedDoc); err != nil {
+		t.Fatalf("回写文件不是 JSON: %v", err)
+	}
+	authObj := savedDoc["auth"].(map[string]any)
+	// decryptWBEncrypted 解出的明文可能是 JSON 数字（float64）或字符串。
+	var expires int64
+	switch v := authObj["expiresAt"].(type) {
+	case float64:
+		expires = int64(v)
+	case string:
+		fmt.Sscanf(v, "%d", &expires)
+	}
+	if expires != 1900000000000 {
+		t.Fatalf("回写 expiresAt=%d want 1900000000000（保留毫秒单位）", expires)
+	}
+	// H2：未知字段 phoneNumber 必须保留；未改动的 nickname 保留原加密信封。
+	// 注意看**原始写回文件**（saved），不是解密后的 doc——解密后 nickname 本来就是明文。
+	var rawSaved map[string]any
+	if err := json.Unmarshal(saved, &rawSaved); err != nil {
+		t.Fatalf("回写文件不是 JSON: %v", err)
+	}
+	if _, ok := rawSaved["account"].(map[string]any)["phoneNumber"]; !ok {
+		t.Fatal("回写丢了 phoneNumber（未知字段不得丢）")
+	}
+	if _, ok := rawSaved["account"].(map[string]any)["nickname"].(map[string]any)["$wbEncrypted"]; !ok {
+		t.Fatal("未改动的 nickname 应保留原加密信封，不得改写")
+	}
+}
+
+// TestSaveAtomicFlatEncryptedFields 扁平加密文件回写：token 必须重新封装成信封，
+// 不能因为路径无 auth. 前缀而漏封、把 token 明文写回。
+func TestSaveAtomicFlatEncryptedFields(t *testing.T) {
+	raw, err := os.ReadFile(wbVectorPath)
+	if err != nil {
+		t.Fatalf("读向量失败: %v", err)
+	}
+	var nested map[string]any
+	if err := json.Unmarshal(raw, &nested); err != nil {
+		t.Fatal(err)
+	}
+	flat := map[string]any{}
+	for k, v := range nested["auth"].(map[string]any) {
+		flat[k] = v
+	}
+	flat["uid"] = nested["account"].(map[string]any)["uid"]
+	flat["nickname"] = nested["account"].(map[string]any)["nickname"]
+	flatRaw, _ := json.Marshal(flat)
+
+	path := filepath.Join(t.TempDir(), "flat.info")
+	if err := os.WriteFile(path, flatRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Parse(flatRaw)
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	a.FilePath = path
+	a.AccessToken = "at-flat-refreshed"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("写回失败: %v", err)
+	}
+	saved, _ := os.ReadFile(path)
+	if strings.Contains(string(saved), "at-flat-refreshed") {
+		t.Fatal("扁平加密文件回写出现明文 token（漏封）")
+	}
+	again, err := Parse(saved)
+	if err != nil || again.AccessToken != "at-flat-refreshed" {
+		t.Fatalf("回写后解析失败: %v / %+v", err, again)
 	}
 }
 

@@ -109,46 +109,6 @@ func wbJoinPath(prefix, key string) string {
 	return prefix + "." + key
 }
 
-// sealForSave 只重新封装「读入时确实是信封」的字段。
-//
-// 为什么不按固定清单封：客户端封哪些字段是它自己的契约（实测封 accessToken /
-// refreshToken / nickname / phoneNumber，expiresAt 保持明文），照我们的清单去封会把
-// 它读作明文的字段也加密，桌面端就读不回来了。来源文件没加密的字段一律不碰。
-// 任一字段封装失败即报错（调用方不得落盘），不静默降级成明文。
-func sealForSave(doc map[string]any, sealed map[string]bool) error {
-	for path := range sealed {
-		parts := strings.Split(path, ".")
-		if len(parts) != 2 {
-			continue // accounts[]/allAccounts[] 这类我们不回写的容器，跳过
-		}
-		parent, ok := doc[parts[0]].(map[string]any)
-		if !ok {
-			continue
-		}
-		v, ok := parent[parts[1]]
-		if !ok || v == nil {
-			continue
-		}
-		if _, isEnvelope := v.(map[string]any); isEnvelope {
-			continue // 已经是信封
-		}
-		env, err := sealWBValue(v)
-		if err != nil {
-			return err
-		}
-		parent[parts[1]] = env
-	}
-	// 凭据两个字段必须封上：漏了就是明文 token 覆盖加密文件。
-	for _, k := range []string{"accessToken", "refreshToken"} {
-		if authObj, ok := doc["auth"].(map[string]any); ok && sealed["auth."+k] {
-			if _, isEnvelope := authObj[k].(map[string]any); !isEnvelope {
-				return fmt.Errorf("at_rest_seal_failed: %s 未能封装，拒绝以明文落盘", k)
-			}
-		}
-	}
-	return nil
-}
-
 // wbDecryptEnvelope 解一个 base64 信封，返回明文解包后的值。
 func wbDecryptEnvelope(envelopeB64 string, key [32]byte) (any, error) {
 	rawEnv, err := base64.StdEncoding.DecodeString(envelopeB64)
@@ -243,9 +203,14 @@ func wbDecodePlain(plain []byte) any {
 	}
 	v = wbUnwrapBuffer(v)
 	if s, ok := v.(string); ok {
-		var again any
-		if json.Unmarshal([]byte(s), &again) == nil {
-			return wbUnwrapBuffer(again)
+		// 只有看起来像 JSON 对象/数组的字符串才二次解析：纯数字字符串（token/
+		// nickname）被 Unmarshal 成 float64 后，Parse 的 string 字段会直接报错。
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			var again any
+			if json.Unmarshal([]byte(trimmed), &again) == nil {
+				return wbUnwrapBuffer(again)
+			}
 		}
 	}
 	return v

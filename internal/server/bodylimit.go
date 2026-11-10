@@ -11,6 +11,7 @@
 package server
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
@@ -20,6 +21,16 @@ import (
 // defaultMaxPayloadBytes 缺省上限。允许范围由配置层校验（server.max_payload_bytes
 // 8–512 MiB），这里只兜「没配」。
 const defaultMaxPayloadBytes = 64 << 20
+
+// bodyLimitCtxKey 标记「内部转换后的 body」：/v1/messages、/v1/responses 先按
+// 客户端原始 body 扣一次上限，再翻译成 chat body 调 chatCompletions；后者若再
+// 套同一上限，接近上限的合法请求会因转换膨胀被二次 413。
+type bodyLimitCtxKey struct{}
+
+// withSkipBodyLimit 在请求 context 上标记「不再套入站上限」。
+func withSkipBodyLimit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bodyLimitCtxKey{}, true)
+}
 
 // bodyReadError 读体失败。TooLarge 时调用方按各自协议的形状回 413，其余按既有的
 // 400 invalid_request 处理（与改动前的 "read body: …" 文案一致）。
@@ -44,9 +55,20 @@ func (e *bodyReadError) Error() string {
 // 不去看头，因为头可以撒谎，读进去的字节不会。
 func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bodyReadError) {
 	limit := h.maxPayload()
+	if v, _ := r.Context().Value(bodyLimitCtxKey{}).(bool); v {
+		// 内部转换后的 body 已按原始请求扣过上限，这里只防失控（512MiB 硬护栏）。
+		limit = 512 << 20
+	}
+	// 声明了超大 Content-Length：不必先读满 limit 才判——直接回 413 并关连接，
+	// 避免一次 64MiB 上传被完整读进内存（客户端可能继续发，drain 只读固定上限）。
+	if r.ContentLength > limit {
+		w.Header().Set("Connection", "close")
+		drainBody(w, r, 4<<10)
+		return nil, &bodyReadError{TooLarge: true, Limit: limit}
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if int64(len(body)) > limit {
-		drainBody(w, r, limit)
+		drainBody(w, r, 4<<10)
 		return nil, &bodyReadError{TooLarge: true, Limit: limit}
 	}
 	if err != nil {
@@ -57,9 +79,9 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 
 // drainBody 排空剩余上传（读满 limit 字节或 2s 到点即停）。限时是为了不让一个慢速
 // 客户端把连接和 goroutine 拖住。
-func drainBody(w http.ResponseWriter, r *http.Request, limit int64) {
+func drainBody(w http.ResponseWriter, r *http.Request, maxDrain int64) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _ = io.CopyN(io.Discard, r.Body, limit)
+	_, _ = io.CopyN(io.Discard, r.Body, maxDrain)
 }
 
 // writeBodyError 按协议的两种错误形状回包（OpenAI / Anthropic）。

@@ -397,6 +397,38 @@ func DeriveCacheKey(body []byte) string {
 	return deriveKey(obj)
 }
 
+// DeriveBindKey 账号粘性键：内容派生键再掺入 user_id（若客户端发了）。
+//
+// 为什么不能直接用 DeriveCacheKey：只哈希 system+首条 user 时，不同用户发同一句
+// 「hi」「继续」会得到同一个键，等于绕过 ExtractKey 的 user_id 抑制，把大量无关
+// 流量钉到同一账号/缓存槽。掺入 user_id 后仍是**对话级**（同一用户的不同首句
+// 不同键），但不同用户绝不互撞。没有 user_id 时退回内容键（与无标识客户端同路径）。
+func DeriveBindKey(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	base := deriveKey(obj)
+	if base == "" {
+		return ""
+	}
+	uid := ""
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		uid = strOrEmpty(meta["user_id"])
+	}
+	if uid == "" {
+		uid = strOrEmpty(obj["user_id"])
+	}
+	if uid == "" {
+		return base
+	}
+	sum := sha256.Sum256([]byte(uid + "\x00" + base))
+	return "b-" + hex.EncodeToString(sum[:16])
+}
+
 // derivedKeyPrefix 派生键前缀，与显式会话 id 的命名空间隔离：
 // 即便客户端恰好传了形如 "d-<hex>" 的显式 id 也不至于与派生键混淆（显式 id 优先返回）。
 const derivedKeyPrefix = "d-"

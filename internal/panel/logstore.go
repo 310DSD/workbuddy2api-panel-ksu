@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,12 +48,15 @@ type LogStore struct {
 	mu            sync.Mutex
 	dir           string
 	retentionDays int
-	maxBytes      int64
+	maxBytes      int64  // 目录总量硬上限
+	maxFileBytes  int64  // 单文件轮转阈值
+	path          string // 当前文件路径
 	file          *os.File
 	bw            *bufio.Writer
 	day           string // 当前文件对应的自然日（CST，与切天口径一致）
 	written       int64  // 当前文件已写字节（上限判定用）
 	err           string // 最近一次写盘失败原因（面板可提示）
+	closed        bool   // 已 Close：之后的 Append 不再重新打开文件
 }
 
 // NewLogStore 创建存储并做一次保留期清理。dir 为空或建目录失败时返回 nil
@@ -71,6 +75,12 @@ func NewLogStore(dir string, retentionDays, maxMB int) *LogStore {
 		return nil
 	}
 	s := &LogStore{dir: dir, retentionDays: retentionDays, maxBytes: int64(maxMB) << 20}
+	// 单文件阈值取总量 1/4（不低于 1MiB）：一天最多 4 个序号文件，既避免单文件
+	// 过大，也不会因为一次流量峰值把当天日志拆成几十个碎片。
+	s.maxFileBytes = s.maxBytes / 4
+	if s.maxFileBytes < 1<<20 {
+		s.maxFileBytes = 1 << 20
+	}
 	s.cleanup()
 	return s
 }
@@ -110,12 +120,15 @@ func (s *LogStore) Append(e LogEntry) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 
 	day := e.TS.In(cst.Loc).Format("2006-01-02")
 	needRotate := s.file == nil || day != s.day
 	// 单文件超上限：同一天内换个序号文件继续写，而不是覆盖（否则当天日志只剩一半）。
 	// 只在「跨天」或「已经超限」时轮转；上限是软约束，避免逐行 stat。
-	if !needRotate && s.maxBytes > 0 && s.written >= s.maxBytes {
+	if !needRotate && s.maxFileBytes > 0 && s.written >= s.maxFileBytes {
 		needRotate = true
 	}
 	if needRotate {
@@ -173,8 +186,12 @@ func (s *LogStore) rotateLocked(day string) {
 		s.written = 0
 	}
 	s.file = f
+	s.path = path
 	s.bw = bufio.NewWriterSize(f, 64<<10)
 	s.day = day
+	// 总量/保留期硬约束：长期不重启时也要在每次轮转（跨天/超限）回收旧文件。
+	s.cleanupLocked()
+	s.enforceTotalLocked()
 }
 
 // closeLocked 刷盘并关闭当前文件。调用方必须持 s.mu。
@@ -212,6 +229,7 @@ func (s *LogStore) Close() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	s.closeLocked()
 	return nil
 }
@@ -230,8 +248,35 @@ func (s *LogStore) files() []string {
 		}
 		out = append(out, filepath.Join(s.dir, name))
 	}
-	sort.Strings(out)
+	// 文件名排序会把 .10 排在 .2 前：按「日期 + 序号」数值排序，保证回填/导出
+	// 按真实时间顺序读。
+	sort.SliceStable(out, func(i, j int) bool { return logFileLess(out[i], out[j]) })
 	return out
+}
+
+// logFileLess panel-<day>[.N].jsonl 的自然顺序：日期升序，同日后缀序号升序。
+func logFileLess(a, b string) bool {
+	da, sa := splitLogFileName(a)
+	db, sb := splitLogFileName(b)
+	if da != db {
+		return da < db
+	}
+	return sa < sb
+}
+
+// splitLogFileName 返回 (day, seq)；seq 缺省 1。
+func splitLogFileName(path string) (string, int) {
+	base := strings.TrimSuffix(filepath.Base(path), "."+logStoreExt)
+	base = strings.TrimPrefix(base, "panel-")
+	day := base
+	seq := 1
+	if len(base) > 10 && base[10] == '.' {
+		day = base[:10]
+		if n, err := strconv.Atoi(base[11:]); err == nil && n > 0 {
+			seq = n
+		}
+	}
+	return day, seq
 }
 
 // dayOfFile 从文件名取自然日（panel-2026-11-09.jsonl / panel-2026-11-09.2.jsonl）。
@@ -306,13 +351,12 @@ func readLogFile(path string) []LogEntry {
 //
 // 按天选文件（文件名即日期），再按行内的 TS 精确裁剪——这样跨天区间不会带进
 // 区间外的行，且不必把全部历史读进内存两遍（每行独立判定，直接流式写 zip）。
-func (s *LogStore) Export(w *os.File, from, to time.Time) (int, error) {
+func (s *LogStore) Export(w *os.File, from, to time.Time) (files int, rows int, err error) {
 	if s == nil {
-		return 0, fmt.Errorf("日志落盘未启用")
+		return 0, 0, fmt.Errorf("日志落盘未启用")
 	}
 	s.Flush()
 	zw := zip.NewWriter(w)
-	written := 0
 	for _, path := range s.files() {
 		day := dayOfFile(path)
 		if day == "" {
@@ -326,33 +370,37 @@ func (s *LogStore) Export(w *os.File, from, to time.Time) (int, error) {
 		if fileDay.AddDate(0, 0, 1).Before(from) || fileDay.After(to) {
 			continue
 		}
-		if err := copyFilteredToZip(zw, path, filepath.Base(path), from, to); err != nil {
+		n, err := copyFilteredToZip(zw, path, filepath.Base(path), from, to)
+		if err != nil {
 			_ = zw.Close()
-			return written, err
+			return files, rows, err
 		}
-		written++
+		if n > 0 {
+			files++
+			rows += n
+		}
 	}
 	if err := zw.Close(); err != nil {
-		return written, err
+		return files, rows, err
 	}
-	return written, nil
+	return files, rows, nil
 }
 
 // copyFilteredToZip 把一个日志文件里落在区间内的行写进 zip。
-func copyFilteredToZip(zw *zip.Writer, path, name string, from, to time.Time) error {
+func copyFilteredToZip(zw *zip.Writer, path, name string, from, to time.Time) (int, error) {
 	src, err := os.Open(path)
 	if err != nil {
-		return nil // 单个文件读不了不拖累整体导出
+		return 0, nil // 单个文件读不了不拖累整体导出
 	}
 	defer src.Close()
 	dst, err := zw.Create(name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	sc := bufio.NewScanner(src)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	bw := bufio.NewWriterSize(dst, 64<<10)
-	defer bw.Flush()
+	rows := 0
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -369,18 +417,33 @@ func copyFilteredToZip(zw *zip.Writer, path, name string, from, to time.Time) er
 			continue
 		}
 		if _, err := bw.Write(line); err != nil {
-			return err
+			return rows, err
 		}
 		if err := bw.WriteByte('\n'); err != nil {
-			return err
+			return rows, err
 		}
+		rows++
 	}
-	return nil
+	if err := sc.Err(); err != nil {
+		return rows, err
+	}
+	if err := bw.Flush(); err != nil {
+		return rows, err
+	}
+	return rows, nil
 }
 
 // cleanup 删除保留期之外的文件（启动时跑一次）。
 func (s *LogStore) cleanup() {
-	cutoff := cst.Now().AddDate(0, 0, -s.retentionDays).Format("2006-01-02")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupLocked()
+}
+
+// cleanupLocked 删除保留期之外的文件（调用方持锁）。保留 N 个自然日：
+// 今天是第 1 天，cutoff = 今天-(N-1) 天，早于 cutoff 的才删。
+func (s *LogStore) cleanupLocked() {
+	cutoff := cst.Now().AddDate(0, 0, -(s.retentionDays - 1)).Format("2006-01-02")
 	for _, path := range s.files() {
 		day := dayOfFile(path)
 		// 文件名为空（畸形名）不删：宁可留着让人自己看，也不误删别人的文件。
@@ -388,5 +451,36 @@ func (s *LogStore) cleanup() {
 			continue
 		}
 		_ = os.Remove(path)
+	}
+}
+
+// enforceTotalLocked 目录总量硬上限：按文件自然顺序删除最旧文件，直到
+// 剩余文件（不含当前正在写的文件）总量 + 当前文件 < maxBytes。
+// 调用方持锁；maxBytes<=0 不限制。
+func (s *LogStore) enforceTotalLocked() {
+	if s.maxBytes <= 0 {
+		return
+	}
+	files := s.files()
+	var total int64
+	for _, p := range files {
+		if info, err := os.Stat(p); err == nil {
+			total += info.Size()
+		}
+	}
+	// 从最旧开始删，直到总量回到上限内；永远保留当前文件（s.file 对应的路径
+	// 可能还没进 files 快照，用 s.day 判断）。
+	for _, p := range files {
+		if total+s.written < s.maxBytes {
+			break
+		}
+		if p == s.path {
+			continue // 不删当前文件
+		}
+		if info, err := os.Stat(p); err == nil {
+			if os.Remove(p) == nil {
+				total -= info.Size()
+			}
+		}
 	}
 }

@@ -49,6 +49,34 @@ type Auth struct {
 	// SaveAtomic 回写时必须逐个复原成信封，否则刷新后的 token 会以明文覆盖掉
 	// 桌面端的加密文件。nil = 来源文件没加密。
 	wbSealed map[string]bool
+
+	// rawDoc 原始磁盘文档（解密前的形状）：SaveAtomic 以它为基底，保留未知字段
+	//（如 phoneNumber）与字段级 Buffer/JSON 包装；nil = 本进程新建的账号。
+	rawDoc map[string]any
+	// 解析时的原始值：只在字段真的变化时重写，未变化的加密字段保留原信封，
+	// 避免把 Buffer 包装的 nickname 改写成裸字符串。
+	origAccessToken  string
+	origRefreshToken string
+	origExpiresAt    int64
+	origNickname     string
+	// expiresAtMS 源文件 expiresAt 是毫秒（13 位）：内部统一按秒处理，回写时还原。
+	expiresAtMS bool
+}
+
+// cloneJSONMap 深拷贝 JSON 文档（值域只有 map/slice/string/float64/bool/nil）。
+func cloneJSONMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -240,6 +268,12 @@ func Parse(raw []byte) (*Auth, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("empty auth storage")
 	}
+	// 保留解密前的原始文档：SaveAtomic 以它为基底写回，未知字段（phoneNumber 等）
+	// 与字段级 Buffer 包装不会因为重建文档而丢失。
+	var rawDoc map[string]any
+	if json.Unmarshal(raw, &rawDoc) != nil {
+		rawDoc = nil
+	}
 	// 新版桌面端把 auth 字段换成 $wbEncrypted 信封（见 wbencrypted.go）。
 	// 解密后再按原两形态解析；未加密文件原样返回，不吃这条路径。
 	dec, sealed, err := decryptWBEncrypted(raw)
@@ -313,8 +347,14 @@ func Parse(raw []byte) (*Auth, error) {
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
 	}
+	a.expiresAtMS = a.ExpiresAt > 1_000_000_000_000
 	a.ExpiresAt = normalizeExpiresAt(a.ExpiresAt)
 	a.wbSealed = sealed
+	a.rawDoc = rawDoc
+	a.origAccessToken = a.AccessToken
+	a.origRefreshToken = a.RefreshToken
+	a.origExpiresAt = a.ExpiresAt
+	a.origNickname = a.Nickname
 	return &a, nil
 }
 
@@ -328,7 +368,20 @@ func normalizeExpiresAt(v int64) int64 {
 	return v
 }
 
-// SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
+// saveBaseDoc 回写基底：优先原始文档（保留未知字段/包装），否则新建嵌套骨架。
+func (a *Auth) saveBaseDoc() map[string]any {
+	if a.rawDoc != nil {
+		if doc := cloneJSONMap(a.rawDoc); doc != nil {
+			return doc
+		}
+	}
+	return map[string]any{
+		"auth":    map[string]any{},
+		"account": map[string]any{},
+	}
+}
+
+// SaveAtomic 以原文件形状原子写回 FilePath（tmp + rename），保留未知字段与加密包装。
 // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
 func (a *Auth) SaveAtomic() error {
@@ -340,31 +393,93 @@ func (a *Auth) SaveAtomic() error {
 	if a.FilePath == "" {
 		return fmt.Errorf("no FilePath set")
 	}
-	doc := map[string]any{
-		"auth": map[string]any{
-			"accessToken":  a.AccessToken,
-			"refreshToken": a.RefreshToken,
-			"expiresAt":    a.ExpiresAt,
-			"domain":       a.Domain,
-			"realm":        a.realm,
-		},
-		"account": map[string]any{
-			"uid":          a.UID,
-			"enterpriseId": a.EnterpriseID,
-			"nickname":     a.Nickname,
-		},
+	doc := a.saveBaseDoc()
+	// 形状保持：原文件是嵌套形就写 auth/account，扁平形就写顶层——不把用户的
+	// 扁平文件改成嵌套形（桌面端/插件两种都能读，但没有理由改写格式）。
+	nested := false
+	authObj, _ := doc["auth"].(map[string]any)
+	if authObj != nil {
+		nested = true
+	} else {
+		authObj = doc
 	}
-	// DeviceToken 非空才写回顶层 device_token：避免在无该字段的旧文件里引入空键
-	// （保持与插件 OAuth 输出形状一致，插件读取忽略未知键）。
-	if a.DeviceToken != "" {
-		doc["device_token"] = a.DeviceToken
+	accObj, _ := doc["account"].(map[string]any)
+	if accObj == nil {
+		accObj = doc
 	}
-	if len(a.wbSealed) > 0 {
-		// 来源文件是加密的：只把「读入时确实是信封」的字段重新封装（客户端封哪些
-		// 字段是它自己的契约：实测 expiresAt 保持明文，按固定清单封会让桌面端读不回来）。
-		if err := sealForSave(doc, a.wbSealed); err != nil {
+	authPath := func(k string) string {
+		if nested {
+			return "auth." + k
+		}
+		return k
+	}
+	accPath := func(k string) string {
+		if nested {
+			return "account." + k
+		}
+		return k
+	}
+	set := func(obj map[string]any, key string, val any, path string) error {
+		if a.wbSealed[path] {
+			env, err := sealWBValue(val)
+			if err != nil {
+				return err
+			}
+			obj[key] = env
+			return nil
+		}
+		obj[key] = val
+		return nil
+	}
+	// 只在字段真的变化时重写：未变化的加密字段保留原信封（连同 Buffer 包装），
+	// 避免「没改 nickname 却把它的加密格式洗掉」。
+	if a.AccessToken != a.origAccessToken || !a.wbSealed[authPath("accessToken")] {
+		if err := set(authObj, "accessToken", a.AccessToken, authPath("accessToken")); err != nil {
 			return err
 		}
+	}
+	if a.RefreshToken != a.origRefreshToken || !a.wbSealed[authPath("refreshToken")] {
+		if err := set(authObj, "refreshToken", a.RefreshToken, authPath("refreshToken")); err != nil {
+			return err
+		}
+	}
+	if a.ExpiresAt != a.origExpiresAt || !a.wbSealed[authPath("expiresAt")] {
+		expires := a.ExpiresAt
+		if a.expiresAtMS {
+			expires *= 1000 // 还原源文件单位：内部按秒，桌面端毫秒文件回写毫秒
+		}
+		if err := set(authObj, "expiresAt", expires, authPath("expiresAt")); err != nil {
+			return err
+		}
+	}
+	if a.Nickname != "" && (a.Nickname != a.origNickname || !a.wbSealed[accPath("nickname")]) {
+		if err := set(accObj, "nickname", a.Nickname, accPath("nickname")); err != nil {
+			return err
+		}
+	}
+	if a.UID != "" {
+		if err := set(accObj, "uid", a.UID, accPath("uid")); err != nil {
+			return err
+		}
+	}
+	if a.EnterpriseID != "" {
+		if err := set(accObj, "enterpriseId", a.EnterpriseID, accPath("enterpriseId")); err != nil {
+			return err
+		}
+	}
+	if a.Domain != "" {
+		if err := set(authObj, "domain", a.Domain, authPath("domain")); err != nil {
+			return err
+		}
+	}
+	if a.realm != "" {
+		if err := set(authObj, "realm", a.realm, authPath("realm")); err != nil {
+			return err
+		}
+	}
+	// DeviceToken 非空才写回顶层 device_token：避免在无该字段的旧文件里引入空键。
+	if a.DeviceToken != "" {
+		doc["device_token"] = a.DeviceToken
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -400,17 +515,28 @@ func LoadDir(dir string) ([]*Auth, error) {
 	// <name>.<ts>.<pid>.<uuid>.info 轮转备份），池里只有一个槽位、**后载入者胜出**。
 	// 若按 glob 字典序载入，陈旧备份可能排在后面胜出 → 表现为那个账号 token 失效。
 	// 改为按 mtime 升序：最新凭证最后进池。
-	sort.SliceStable(files, func(i, j int) bool {
-		ai, aerr := os.Stat(files[i])
-		bj, berr := os.Stat(files[j])
-		if aerr != nil || berr != nil {
-			return files[i] < files[j]
+	// 预计算 mtime：比较器内 os.Stat 会在文件变化时破坏严格弱序。
+	type fileTime struct {
+		path string
+		mod  time.Time
+	}
+	ft := make([]fileTime, 0, len(files))
+	for _, f := range files {
+		mod := time.Time{}
+		if info, err := os.Stat(f); err == nil {
+			mod = info.ModTime()
 		}
-		if ai.ModTime().Equal(bj.ModTime()) {
-			return files[i] < files[j]
+		ft = append(ft, fileTime{path: f, mod: mod})
+	}
+	sort.SliceStable(ft, func(i, j int) bool {
+		if ft[i].mod.Equal(ft[j].mod) {
+			return ft[i].path < ft[j].path
 		}
-		return ai.ModTime().Before(bj.ModTime())
+		return ft[i].mod.Before(ft[j].mod)
 	})
+	for i := range ft {
+		files[i] = ft[i].path
+	}
 	// seenUID 重复 UID 检测：同 UID 出现在多个文件时打 WARN 告警含两文件路径，
 	// 由「后载入者（mtime 最新）胜出」保持现状行为（不改变加载结果）。
 	seenUID := make(map[string]string, len(files))

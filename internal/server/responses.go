@@ -63,7 +63,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(chat, &peek)
 
 	// 复用 chat 管道：克隆请求（context 里带着 requestTrace，流水行/归档照常工作）。
-	r2 := r.Clone(r.Context())
+	r2 := r.Clone(withSkipBodyLimit(r.Context()))
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
 	rw := newResponsesWriter(w, peek.Stream, modelBare(peek.Model))
