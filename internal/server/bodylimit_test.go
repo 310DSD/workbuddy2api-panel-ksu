@@ -139,3 +139,20 @@ func TestMessagesOversizeBodyIsAnthropic(t *testing.T) {
 		t.Errorf("形状不对: %+v (%s)", resp, rec.Body)
 	}
 }
+
+// TestReadBodyKnownLengthDoesNotReadAll Content-Length 超限时只 drain 固定少量，
+// 不能把 1MB 上传整段读进内存（ContentLength 预检的意义）。
+func TestReadBodyKnownLengthDoesNotReadAll(t *testing.T) {
+	h := NewHandler(Config{MaxPayloadBytes: 1 << 10})
+	cr := &countingReader{r: strings.NewReader(strings.Repeat("a", 1<<20))}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", cr)
+	req.ContentLength = 1 << 20
+	rec := httptest.NewRecorder()
+	_, berr := h.readBody(rec, req)
+	if berr == nil || !berr.TooLarge {
+		t.Fatalf("应判超限, berr=%v", berr)
+	}
+	if cr.n > 8<<10 {
+		t.Fatalf("读了 %d 字节；Content-Length 超限不应把整段读进来", cr.n)
+	}
+}

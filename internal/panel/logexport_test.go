@@ -49,7 +49,7 @@ func TestLogsExportServesZip(t *testing.T) {
 	store.Flush()
 
 	rec := httptest.NewRecorder()
-	p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, "/panel/api/logs/export?days=1", nil))
+	p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, "/panel/api/logs/export?days=3", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d want 200（body=%s）", rec.Code, rec.Body.String())
 	}
