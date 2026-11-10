@@ -60,3 +60,24 @@ func TestP1ConfigOverrides(t *testing.T) {
 		t.Error("max_payload_bytes < 8MiB 应报错")
 	}
 }
+
+// TestRestartRequiredFieldsIncludeP1 新配置项都在启动期装配（Handler/LogStore），
+// 面板保存后必须提示重启，不能静默认为已生效。
+func TestRestartRequiredFieldsIncludeP1(t *testing.T) {
+	c := Default()
+	got := map[string]bool{}
+	for _, f := range restartRequiredFields(c) {
+		got[f] = true
+	}
+	for _, f := range []string{
+		"server.max_payload_bytes",
+		"upstream.restriction_hold_seconds",
+		"logging.panel_log_enabled",
+		"logging.panel_log_retention_days",
+		"logging.panel_log_max_mb",
+	} {
+		if !got[f] {
+			t.Errorf("restartRequiredFields 缺 %s", f)
+		}
+	}
+}

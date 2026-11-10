@@ -264,3 +264,50 @@ func TestParseUnencryptedStillWorks(t *testing.T) {
 		t.Fatalf("明文解析结果不对: %+v", a)
 	}
 }
+
+// TestSaveAtomicRenameKeepsBufferShape 改昵称后仍按源文件的 Buffer 包装加密：
+// 桌面端把 nickname 读作 Buffer，写成裸字符串会导致它显示乱码/读不回来。
+func TestSaveAtomicRenameKeepsBufferShape(t *testing.T) {
+	raw, err := os.ReadFile(wbVectorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "auth.info")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.FilePath = path
+	a.Nickname = "改名"
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := os.ReadFile(path)
+	var doc map[string]any
+	if err := json.Unmarshal(saved, &doc); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := doc["account"].(map[string]any)["nickname"].(map[string]any)
+	b64, _ := env["envelope"].(string)
+	if b64 == "" {
+		t.Fatal("改名的 nickname 未加密")
+	}
+	key := sha256.Sum256([]byte(wbAtRestSecretKey))
+	plain, err := wbDecryptEnvelopeRaw(b64, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf struct {
+		Type string `json:"type"`
+		Data []byte `json:"data"`
+	}
+	if err := json.Unmarshal(plain, &buf); err != nil || buf.Type != "Buffer" {
+		t.Fatalf("nickname 明文未保持 Buffer 形态: type=%q err=%v plain=%s", buf.Type, err, plain)
+	}
+	if string(buf.Data) != "改名" {
+		t.Fatalf("Buffer 内容=%q want 改名", string(buf.Data))
+	}
+}

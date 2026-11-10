@@ -111,6 +111,16 @@ func wbJoinPath(prefix, key string) string {
 
 // wbDecryptEnvelope 解一个 base64 信封，返回明文解包后的值。
 func wbDecryptEnvelope(envelopeB64 string, key [32]byte) (any, error) {
+	plain, err := wbDecryptEnvelopeRaw(envelopeB64, key)
+	if err != nil {
+		return nil, err
+	}
+	return wbDecodePlain(plain), nil
+}
+
+// wbDecryptEnvelopeRaw 解信封并返回**未解码**的明文字节（用于判断原文是否为
+// Buffer 包装，回写时按原形态复刻）。
+func wbDecryptEnvelopeRaw(envelopeB64 string, key [32]byte) ([]byte, error) {
 	rawEnv, err := base64.StdEncoding.DecodeString(envelopeB64)
 	if err != nil {
 		return nil, fmt.Errorf("at_rest_bad_envelope: %w", err)
@@ -146,7 +156,61 @@ func wbDecryptEnvelope(envelopeB64 string, key [32]byte) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("at_rest_decrypt_failed: %w", err)
 	}
-	return wbDecodePlain(plain), nil
+	return plain, nil
+}
+
+// wbEnvelopeIsBuffer 路径上的信封明文是否为 Buffer 包装（{"type":"Buffer","data":[...]}）。
+func wbEnvelopeIsBuffer(rawDoc map[string]any, path string) bool {
+	v, ok := wbRawPath(rawDoc, path)
+	if !ok {
+		return false
+	}
+	env, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	b64, _ := env["envelope"].(string)
+	if b64 == "" {
+		return false
+	}
+	key := sha256.Sum256([]byte(wbAtRestSecretKey))
+	plain, err := wbDecryptEnvelopeRaw(b64, key)
+	if err != nil {
+		return false
+	}
+	var probe map[string]any
+	if json.Unmarshal(plain, &probe) != nil {
+		return false
+	}
+	t, _ := probe["type"].(string)
+	return t == "Buffer"
+}
+
+// wbRawPath 按 "account.nickname" 形态取原始文档里的值。
+func wbRawPath(rawDoc map[string]any, path string) (any, bool) {
+	parts := strings.Split(path, ".")
+	var cur any = rawDoc
+	for _, p := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur, ok = m[p]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+// wbBufferValue 把字符串包成桌面端的 Buffer 形态（UTF-8 字节数组）。
+func wbBufferValue(s string) map[string]any {
+	bs := []byte(s)
+	data := make([]any, len(bs))
+	for i, b := range bs {
+		data[i] = float64(b)
+	}
+	return map[string]any{"type": "Buffer", "data": data}
 }
 
 // wbKeyID sha256(sha256(secret)) 的 hex 前 16 位——信封里的 keyId 校验口径。

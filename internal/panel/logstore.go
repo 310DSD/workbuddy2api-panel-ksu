@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -82,6 +83,9 @@ func NewLogStore(dir string, retentionDays, maxMB int) *LogStore {
 		s.maxFileBytes = 1 << 20
 	}
 	s.cleanup()
+	s.mu.Lock()
+	s.enforceTotalLocked()
+	s.mu.Unlock()
 	return s
 }
 
@@ -344,6 +348,9 @@ func readLogFile(path string) []LogEntry {
 		}
 		out = append(out, e)
 	}
+	if err := sc.Err(); err != nil {
+		log.Printf("WARN: [panel] 读取日志 %s 失败: %v", filepath.Base(path), err)
+	}
 	return out
 }
 
@@ -390,7 +397,7 @@ func (s *LogStore) Export(w *os.File, from, to time.Time) (files int, rows int, 
 func copyFilteredToZip(zw *zip.Writer, path, name string, from, to time.Time) (int, error) {
 	src, err := os.Open(path)
 	if err != nil {
-		return 0, nil // 单个文件读不了不拖累整体导出
+		return 0, fmt.Errorf("open %s: %w", filepath.Base(path), err)
 	}
 	defer src.Close()
 	dst, err := zw.Create(name)
@@ -464,12 +471,14 @@ func (s *LogStore) enforceTotalLocked() {
 	files := s.files()
 	var total int64
 	for _, p := range files {
+		if p == s.path {
+			continue // 当前文件单独用 s.written 计，避免重复
+		}
 		if info, err := os.Stat(p); err == nil {
 			total += info.Size()
 		}
 	}
-	// 从最旧开始删，直到总量回到上限内；永远保留当前文件（s.file 对应的路径
-	// 可能还没进 files 快照，用 s.day 判断）。
+	// 从最旧开始删，直到总量回到上限内；永远保留当前文件。
 	for _, p := range files {
 		if total+s.written < s.maxBytes {
 			break

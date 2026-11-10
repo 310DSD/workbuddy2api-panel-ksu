@@ -45,7 +45,7 @@ func TestLogsExportDisabled(t *testing.T) {
 // TestLogsExportServesZip 正常路径：回 200 + application/zip + 附件文件名。
 func TestLogsExportServesZip(t *testing.T) {
 	p, store := newExportPanel(t)
-	store.Append(LogEntry{TS: cst.Now().Add(-time.Minute), Ch: ChSys, Text: "export me"})
+	store.Append(LogEntry{TS: cst.Now(), Ch: ChSys, Text: "export me"})
 	store.Flush()
 
 	rec := httptest.NewRecorder()
@@ -96,7 +96,7 @@ func TestLogsExportClampsToRetention(t *testing.T) {
 	if err := p.Logs().SetLogStore(store); err != nil {
 		t.Fatal(err)
 	}
-	store.Append(LogEntry{TS: cst.Now().Add(-time.Minute), Ch: ChSys, Text: "today"})
+	store.Append(LogEntry{TS: cst.Now(), Ch: ChSys, Text: "today"})
 	store.Flush()
 
 	// days=999 仍应成功（只是被钳到 3 天），不该因为参数越界直接报错。

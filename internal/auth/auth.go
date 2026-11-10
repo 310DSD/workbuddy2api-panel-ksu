@@ -61,6 +61,9 @@ type Auth struct {
 	origNickname     string
 	// expiresAtMS 源文件 expiresAt 是毫秒（13 位）：内部统一按秒处理，回写时还原。
 	expiresAtMS bool
+	// nicknameBuffer 源文件昵称明文是 Buffer 包装：改名回写时按原形态复刻，
+	// 避免把桌面端读作 Buffer 的字段写成裸字符串。
+	nicknameBuffer bool
 }
 
 // cloneJSONMap 深拷贝 JSON 文档（值域只有 map/slice/string/float64/bool/nil）。
@@ -355,6 +358,9 @@ func Parse(raw []byte) (*Auth, error) {
 	a.origRefreshToken = a.RefreshToken
 	a.origExpiresAt = a.ExpiresAt
 	a.origNickname = a.Nickname
+	if rawDoc != nil {
+		a.nicknameBuffer = wbEnvelopeIsBuffer(rawDoc, "account.nickname") || wbEnvelopeIsBuffer(rawDoc, "nickname")
+	}
 	return &a, nil
 }
 
@@ -453,7 +459,12 @@ func (a *Auth) SaveAtomic() error {
 		}
 	}
 	if a.Nickname != "" && (a.Nickname != a.origNickname || !a.wbSealed[accPath("nickname")]) {
-		if err := set(accObj, "nickname", a.Nickname, accPath("nickname")); err != nil {
+		val := any(a.Nickname)
+		if a.nicknameBuffer {
+			// 源文件昵称是 Buffer 包装：改名后仍按 Buffer 形态加密。
+			val = wbBufferValue(a.Nickname)
+		}
+		if err := set(accObj, "nickname", val, accPath("nickname")); err != nil {
 			return err
 		}
 	}

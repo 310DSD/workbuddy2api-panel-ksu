@@ -629,7 +629,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// 换行的半帧——下一次 ReadString 会阻塞在 socket 上，此时必须把已写内容
 		// 推给客户端。扫描上限 64KB（bufio 容量），每帧一次 Contains 成本可忽略。
 		p, _ := br.Peek(n)
-		if !bytes.Contains(bytes.TrimLeft(p, "\r\n"), []byte("\n\n")) {
+		trimmed := bytes.TrimLeft(p, "\r\n")
+		// 完整帧的结束标记两种换行都认：LF（\n\n）与 CRLF（\r\n\r\n）。
+		if !bytes.Contains(trimmed, []byte("\n\n")) && !bytes.Contains(trimmed, []byte("\r\n\r\n")) {
 			fl.Flush()
 		}
 	}

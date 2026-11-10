@@ -245,3 +245,25 @@ func TestRingBackfillsFromLogStore(t *testing.T) {
 		t.Fatal("新写入未落盘（回填不能把写路径挂掉）")
 	}
 }
+
+// TestLogStoreTotalCap 目录总量硬上限：长期运行/单日爆量时删除最旧文件，
+// 不允许 .2…99 无限增长把手机磁盘占满。
+func TestLogStoreTotalCap(t *testing.T) {
+	dir := t.TempDir()
+	s := &LogStore{dir: dir, retentionDays: 7, maxBytes: 400, maxFileBytes: 100}
+	s.cleanup()
+	for i := 0; i < 30; i++ {
+		s.Append(LogEntry{TS: dayTS(testDayNew, 12), Ch: ChSys, Text: "0123456789012345678901234567890123456789"})
+	}
+	s.Close()
+	var total int64
+	matches, _ := filepath.Glob(filepath.Join(dir, "panel-*.jsonl"))
+	for _, p := range matches {
+		if info, err := os.Stat(p); err == nil {
+			total += info.Size()
+		}
+	}
+	if total > 400+200 {
+		t.Fatalf("目录总量=%d 超过硬上限（文件数=%d）", total, len(matches))
+	}
+}

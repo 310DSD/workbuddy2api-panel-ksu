@@ -909,8 +909,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
 				case isTransportError(err):
 					// refresh 的网络超时/连接重置不是账号健康问题：记出口，
-					// 不喂账号熔断（弱网下否则会把好号一个个熔断）。
+					// 不喂账号熔断（弱网下否则会把好号一个个熔断）。末端也要
+					// 回 upstream_network，不能落成「没有可用账号」。
 					h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
+					lastErr = fmt.Errorf("%w: %v", errEgressDown, err)
 				default:
 					h.cfg.Pool.NoteError(acct.UID)
 				}

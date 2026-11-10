@@ -31,7 +31,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.2-ksu"
+const appVersion = "1.13.3-ksu"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -555,7 +555,11 @@ func restartRequiredFields(c *Config) []string {
 	}
 	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
-	out = append(out, "server.read_timeout")
+	out = append(out, "server.read_timeout", "server.max_payload_bytes")
+	// 11140 暂停时长在 Handler 构造期读取；面板日志落盘目录/保留策略在启动时
+	// 创建 LogStore——都不是热更新对象，必须提示重启。
+	out = append(out, "upstream.restriction_hold_seconds")
+	out = append(out, "logging.panel_log_enabled", "logging.panel_log_retention_days", "logging.panel_log_max_mb")
 	return out
 }
 
