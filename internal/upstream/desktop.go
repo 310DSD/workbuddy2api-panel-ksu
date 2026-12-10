@@ -60,10 +60,11 @@ func desktopTripleFor(a *auth.Auth) (version, commit string, releaseDate int64) 
 	return desktopVersionCN, desktopCommitCN, desktopReleaseDateCN
 }
 
-// desktopUAFor 桌面端 UA：两段品牌一致（与业务链路同源）。
-func desktopUAFor(a *auth.Auth) string {
+// desktopUAFor 桌面端 UA：两段品牌一致（与业务链路同源）；CLI 段跟随
+// upstream.cli_version 配置（空则按 realm 取默认）。
+func (c *Client) desktopUAFor(a *auth.Auth) string {
 	ver, _, _ := desktopTripleFor(a)
-	return "WorkBuddy/" + ver + " WorkBuddy/" + ver + " CLI/" + defaultCliVersionFor(a)
+	return "WorkBuddy/" + ver + " WorkBuddy/" + ver + " CLI/" + c.cliVersion(a)
 }
 
 // desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase（copilot.tencent.com）。
@@ -139,7 +140,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Domain", c.desktopBase(a))
 	req.Header.Set("X-Product", "SaaS")
 	req.Header.Set("X-Request-ID", deriveID(a, "req")+fmt.Sprintf("%d", time.Now().UnixNano()%1e6))
@@ -240,7 +241,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Product", "SaaS")
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
@@ -417,7 +418,7 @@ func (c *Client) MarketExpertList(a *auth.Auth, expertType string) ([]MarketExpe
 	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Domain", c.chatBase(a))
 	req.Header.Set("X-Product", "SaaS")
 	if a.UID != "" {
@@ -465,7 +466,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 	h.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "text/event-stream")
-	h.Set("User-Agent", desktopUAFor(a))
+	h.Set("User-Agent", c.desktopUAFor(a))
 	h.Set("X-Domain", c.chatBase(a))
 	h.Set("X-Product", "SaaS")
 	h.Set("X-User-Id", a.UID)

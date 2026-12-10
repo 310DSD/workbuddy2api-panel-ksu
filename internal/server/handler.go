@@ -594,9 +594,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// OpenAI 兼容客户端在只配一个模型时经常省略 model：回落上游 "auto" 路由，
 		// 而不是把空 model 转发出去换回 400 model_unavailable。
 		peek.Model = "auto"
-		var obj map[string]any
+		// 用 RawMessage 保住每个值原来的字节：普通 map[string]any 往返会把大整数
+		// 转成 float64 丢精度、把 < > & 转义改写。键序会按字母重排（语义等价）。
+		var obj map[string]json.RawMessage
 		if json.Unmarshal(body, &obj) == nil {
-			obj["model"] = "auto"
+			obj["model"] = json.RawMessage(`"auto"`)
 			if nb, merr := json.Marshal(obj); merr == nil {
 				body = nb
 			}
@@ -1420,7 +1422,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	hint := upstream.NoHealthyAccountHint()
 	if code == "pool_busy" {
 		hint = "pool_busy: every account in this realm is at max in-flight (pool.max_in_flight); the accounts themselves are fine — retry after a short wait"
-		w.Header().Set("Retry-After", "5")
 	}
 	if errors.Is(lastErr, errEgressDown) {
 		hint = "network_egress: the direct egress to upstream failed repeatedly (dial/TLS/reset). " +
@@ -1507,6 +1508,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			hint += "; upstream: " + s
 		}
 		status = http.StatusBadRequest
+	}
+	// Retry-After 只在最终 code 确实是 pool_busy 时发：中途可能被 model_unavailable
+	// 等 400 覆盖，不能在 400 上残留「5 秒后重试」的误导。
+	if code == "pool_busy" {
+		w.Header().Set("Retry-After", "5")
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status

@@ -138,7 +138,9 @@ func decorateAuthURL(raw, realm string) (string, error) {
 		q.Set("version", ver)
 	}
 	if realm != "global" && q.Get("loginSessionId") == "" {
-		q.Set("loginSessionId", newLoginSessionID())
+		if id := newLoginSessionID(); id != "" {
+			q.Set("loginSessionId", id)
+		}
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
