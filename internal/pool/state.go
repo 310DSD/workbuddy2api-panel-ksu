@@ -497,6 +497,15 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 	return total, healthy, cooling, disabled, paused, inFlightFull
 }
 
+// OnlyInFlightFull 报告本域「账号本身都健康，只是每个号都占满在途名额」。
+// 用于把 no_healthy_account(503) 改判成 pool_busy(429)：503 会被标准客户端当
+// 服务故障重试，反而把槽位压得更满（正反馈）。cooling/paused 非零时不算——
+// 那些是「等冷却」，不该说成「等一下就好」。
+func (p *Pool) OnlyInFlightFull(realm string) bool {
+	_, healthy, cooling, _, paused, inFlightFull := p.countsDetailedForRealm(realm)
+	return inFlightFull > 0 && healthy == inFlightFull && cooling == 0 && paused == 0
+}
+
 // ServableNow 报告池当前是否可服务：存在至少一个 healthy 且未占满在途名额的账号。
 // 与 CountsDetailed 的 healthy 口径不同：healthy 只看 disabled/until/breakerUntil（状态机权威判定），
 // 不看 inFlight；ServableNow 额外叠加在途维度，与 chat 的真实可达性（Pick 会跳过 inFlightFull 账号）对齐。

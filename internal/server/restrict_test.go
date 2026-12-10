@@ -1,6 +1,7 @@
 // restrict_test.go 11140 风控连坐保护的两道闸：
 //  1. 命中 11140 就地停手（同一请求不再挨个换号去打）；
-//  2. 15 分钟窗内 2 个不同账号被限制 → 全池暂停派发（期间不打上游，503 + Retry-After）。
+//  2. 15 分钟窗内达到阈值（按池子规模缩放，下限 2）个不同账号被限制 → 该域暂停派发
+//     （期间不打上游，503 + Retry-After）。
 package server
 
 import (
@@ -25,23 +26,23 @@ func postChatRestricted(h *Handler) *httptest.ResponseRecorder {
 // 同一 uid 重复上报不许把计数刷成「两个号」。
 func TestRestrictionGateNeedsTwoAccounts(t *testing.T) {
 	var g restrictionGate
-	if g.note("a", time.Minute) {
+	if g.note("cn", "a", time.Minute, 0) {
 		t.Fatal("只有 1 个账号被限制时不该暂停全池")
 	}
-	if g.note("a", time.Minute) {
+	if g.note("cn", "a", time.Minute, 0) {
 		t.Fatal("同一个账号重复命中不该凑成第二个号")
 	}
-	if d := g.remaining(); d != 0 {
+	if d := g.remaining("cn"); d != 0 {
 		t.Fatalf("remaining=%v want 0", d)
 	}
-	if !g.note("b", time.Minute) {
+	if !g.note("cn", "b", time.Minute, 0) {
 		t.Fatal("窗口内第 2 个不同账号被限制应触发全池暂停")
 	}
-	if d := g.remaining(); d <= 0 || d > time.Minute {
+	if d := g.remaining("cn"); d <= 0 || d > time.Minute {
 		t.Fatalf("remaining=%v want (0, 1m]", d)
 	}
-	g.reset()
-	if d := g.remaining(); d != 0 {
+	g.release()
+	if d := g.remaining("cn"); d != 0 {
 		t.Fatalf("reset 后 remaining=%v want 0", d)
 	}
 }
@@ -51,11 +52,11 @@ func TestRestrictionGateNeedsTwoAccounts(t *testing.T) {
 func TestRestrictionGateHoldDisabled(t *testing.T) {
 	var g restrictionGate
 	for _, uid := range []string{"a", "b", "c"} {
-		if g.note(uid, 0) {
+		if g.note("cn", uid, 0, 0) {
 			t.Fatal("hold=0 时不该暂停")
 		}
 	}
-	if d := g.remaining(); d != 0 {
+	if d := g.remaining("cn"); d != 0 {
 		t.Fatalf("remaining=%v want 0", d)
 	}
 }
@@ -82,7 +83,7 @@ func TestChatStopsRotationOnRestrictedAccount(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("calls=%d want 1（命中 11140 不许换号继续打）", calls)
 	}
-	if d := h.restrict.remaining(); d != 0 {
+	if d := h.restrict.remaining("cn"); d != 0 {
 		t.Fatalf("只有 1 个号被限制时不该暂停全池, remaining=%v", d)
 	}
 
@@ -91,7 +92,7 @@ func TestChatStopsRotationOnRestrictedAccount(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("calls=%d want 2（每个请求各打一次）", calls)
 	}
-	if d := h.restrict.remaining(); d <= 0 {
+	if d := h.restrict.remaining("cn"); d <= 0 {
 		t.Fatalf("窗口内第 2 个号被限制应触发全池暂停, remaining=%v", d)
 	}
 
@@ -132,7 +133,7 @@ func TestChatRestrictionHoldZeroKeepsStopping(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("calls=%d want 2（每个请求仍只打一次）", calls)
 	}
-	if d := h.restrict.remaining(); d != 0 {
+	if d := h.restrict.remaining("cn"); d != 0 {
 		t.Fatalf("hold=0 时不该暂停全池, remaining=%v", d)
 	}
 }

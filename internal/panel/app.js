@@ -937,6 +937,21 @@ if ($('reqOutcome')) $('reqOutcome').onchange = () => {
 if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
 // 运行日志导出：带上 Bearer 头 fetch → blob 下载（不能直接用 <a download>，
 // 导出接口和其余面板 API 一样要求鉴权）。
+// 11140 连坐暂停一键解除：人工判断「这一波过去了」后的唯一出口。
+if ($('btnRestrictRelease')) $('btnRestrictRelease').onclick = async () => {
+  const btn = $('btnRestrictRelease');
+  btn.disabled = true;
+  try {
+    const d = await api('restriction/release', { method: 'POST' });
+    const rel = d && d.released ? d.released : {};
+    const keys = Object.keys(rel);
+    alert(keys.length ? '已解除：' + keys.map(k => k + '（剩余 ' + rel[k] + '）').join('，') : '当前没有暂停中的域');
+  } catch (e) {
+    alert('解除失败：' + (e && e.message ? e.message : e));
+  } finally {
+    btn.disabled = false;
+  }
+};
 if ($('btnLogExport')) $('btnLogExport').onclick = async () => {
   const btn = $('btnLogExport');
   const days = ($('logExportRange') && $('logExportRange').value) || '3';

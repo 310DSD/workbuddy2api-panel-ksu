@@ -65,6 +65,10 @@ type Config struct {
 	// 写入；空或文件不存在 = model_probes 端点返回空集，面板不显示任何实测标注）。
 	// 只读展示：网关不解析、不依赖其内容做任何路由/出站决策。
 	ProbeFile string
+
+	// ReleaseRestriction 立即解除 11140 风控连坐的域级暂停（见 server/restrict.go）；
+	// nil 时该接口返回 501。返回「域 → 原本剩余时长」，空 map = 本来就没暂停。
+	ReleaseRestriction func() map[string]string
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -167,6 +171,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
+	p.mux.HandleFunc("POST /panel/api/restriction/release", p.withAuth(p.restrictionRelease))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
@@ -572,6 +577,18 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: resume uid=%s（恢复参与选号）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// restrictionRelease 立即解除 11140 风控连坐的域级暂停（人工判断「这一波过去了」）。
+// 幂等：没有暂停时返回空 map。回显被解除的域与原本剩余时长，前端据此提示。
+func (p *Panel) restrictionRelease(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseRestriction == nil {
+		writeErr(w, http.StatusNotImplemented, "restriction release unavailable")
+		return
+	}
+	released := p.cfg.ReleaseRestriction()
+	log.Printf("panel: 手动解除风控连坐暂停 %v", released)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": released})
 }
 
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），

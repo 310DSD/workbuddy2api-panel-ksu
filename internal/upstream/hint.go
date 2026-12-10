@@ -59,6 +59,12 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "account session expired at upstream; the account is disabled until re-login"
 	case ErrHardCredit:
 		return "account credits exhausted at upstream; waiting for daily check-in to restore"
+	case ErrBadParams:
+		// 11129/11152 工具定义被整体拒收：指向 tools，客户端才知道改哪儿。
+		if hasBusinessCode(msg, "11129") || hasBusinessCode(msg, "11152") {
+			return "the request's tools definition was rejected by upstream (schema or tool name); fix the tool schema/name — retrying or switching accounts will not help"
+		}
+		return ""
 	case ErrModelBlocked:
 		return "upstream has no such model on this backend; switch model or retry on another account"
 	case ErrContentBlocked:

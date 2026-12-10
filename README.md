@@ -401,7 +401,7 @@ curl -s http://localhost:7863/v1/chat/completions \
 | `prompt.file` | 空 | 提示词文件路径；空 = 内置默认（约 2KB）；路径非空但不可读 → 启动报错 |
 | `upstash.url` / `upstash.token` | 空 | 空 = 纯内存模式（Noop 降级，功能照常） |
 | `server.max_payload_bytes` | `67108864` | 入站请求体安全上限（字节，8–512 MiB）。只挡「大到能把进程读死」的上传（手机 2GB 内存尤其重要），不是大请求预拦截；超限回 413（OpenAI / Anthropic 各自形状）。改动需重启 |
-| `upstream.restriction_hold_seconds` | `1800` | 11140 风控连坐的全池暂停时长（秒）。命中 11140「账号存在异常行为」一律就地停手、不换号；15 分钟内 ≥2 个不同账号被限制则全池暂停这么久（期间 503 + Retry-After）。显式 `0`/负数 = 只停手不暂停 |
+| `upstream.restriction_hold_seconds` | `1800` | 11140 风控连坐的暂停时长**上限**（秒）。命中 11140「账号存在异常行为」一律就地停手、不换号；同一域 15 分钟内达到阈值（可用号数/10，下限 2）个不同账号被限制则暂停该域派发：首次 30s、连续触发 2 倍退避、封顶本值（期间 503 + Retry-After）。显式 `0`/负数 = 只停手不暂停 |
 | `logging.panel_log_enabled` | `true` | 面板「运行日志」按天落盘（重启回填、可导出 ZIP）；目录不可用时自动退回纯内存 |
 | `logging.panel_log_retention_days` | `7` | 面板日志保留天数；导出区间超过保留期会按保留期封顶 |
 | `logging.panel_log_max_mb` | `50` | 面板日志总量上限（MiB，按天文件、单文件超限轮转 `.2/.3`） |
@@ -516,7 +516,9 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 | **零输出**（`zero_output_length`） | HTTP 200 + 收尾帧（任意 `finish_reason`，`content_filter` 除外），但正文 / 思考 / 工具调用**全空** | **不罚账号**，换号重发一次（网关零字节写出，客户端无痕）；全池都撞则回 `502 zero_output_length` + 可行动 hint | 即时 |
 | **通道繁忙**（`upstream_busy`） | 上游 `6020/6021 queue.full` 或 `11134 供应商过载`（结构化 code） | 通道级容量，与账号无关：**不罚号、不轮转、保留会话粘性**，直接回 `429` + `Retry-After`（优先取 `retry_policy.retry_after` / `data.retry_after`，缺省 5s） | 按 Retry-After |
 | **出口断链**（`upstream_network`） | 直连传输层连续失败（连接重置/拨号失败，非超时） | 失败记在**出口**（`direct:<realm>`）而不是账号；秒级退避（1s→15s），连续 4 次直接 503，避免弱网把整池喂到降级阈值 | 5s |
-| **账号风控**（`account_restricted`） | 上游 11140 + 「账号存在异常行为/已被限制」 | 就地停手、该号禁用；15 分钟内 ≥2 个不同账号被限制 → 全池暂停（`account_restricted_hold`，503 + Retry-After），不再拿账号去试 | 按 hold |
+| **全池忙**（`pool_busy`） | 本域每个账号都占满 `pool.max_in_flight`（账号本身健康） | 回 `429` 而不是 `503 no_healthy_account`：503 会被标准客户端当服务故障重试，反而把槽位压得更满 | 5s |
+| **请求级错误**（`bad_params` 等） | 11101 / 11129 工具定义不合规 / 11151 空文本段 / 11115 超长 / 图片无效 / 内容拦截 | 不罚号、不轮转、**不解绑会话粘性**（否则报错一次前缀缓存就永远热不起来），400 透传原文 | 修复请求 |
+| **账号风控**（`account_restricted`） | 上游 code 11140 + 账号专属限制文案（「账号存在异常行为」/ `request illegal` / `unusual activity`） | 就地停手、该号禁用；同一域 15 分钟内达到阈值（可用号数/10，下限 2）个不同账号被限制 → 该域暂停（`account_restricted_hold`，503 + Retry-After），不再拿账号去试 | 30s 起，2 倍退避，封顶 `restriction_hold_seconds` |
 | **空文本段**（`empty_content`） | 上游 400 + code `11151`（某条消息 text 段为空） | 出站前已自动补位（填一个空格）；补位漏网时按请求级错误 400 透传，不罚号不轮转 | 修复请求 |
 | **整体不可用模型**（`model_unavailable`） | 同一域 **≥2 个不同账号**被上游明确回 `11102`（该后端无此模型） | **不打上游直接拒绝**（400），并把该模型从 `/v1/models` 摘除；每 30 分钟放行一个探针请求验证恢复 | 任一账号实测成功即自动解除 |
 | **上游超时**（`upstream_timeout`） | 分四类：`dial`/`tls`（连接建立）、`header`（等响应头）、`idle`（流中停滞） | 不罚账号；`dial`/`tls` 自动**清空连接池 + 换新连接重试一次**（请求未到上游，不重复计费）；全失败回 503 + `Retry-After: 5` + 分类 hint | 即时 |
@@ -532,6 +534,17 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 **熔断器**：所有冷却入口与 5xx 共用唯一连续失败计数器 `fails`；累计达 `breaker_threshold`（默认 3）触发熔断，退避 `breaker_cooldown × 2^retryCount`，封顶 `6h`；成功清零。
 
 **软冷却指数退避**（与熔断器并存的第二条升级线）：软限流的**冷却时长**本身也按连续次数退避——同一账号连续触发软冷却时 `soft_rate × 2^(连续次数-1)`，封顶 `soft_rate_max`。计数 `soft_streak` 独立于熔断器的 `fails`，只在**成功**或**签到解冻**时清零，随 `state.json` 持久化。
+
+### 流式协议健壮性
+
+- **粘帧拆分**：上游偶发把两个 JSON 塞进同一个 `data:` 行（`{a} {b}`），客户端按 SSE 规范只能解析第一个、整轮对话作废。网关按字节深度扫描拆成独立事件，切不动就原样透传。
+- **断流终态**：上游既无 `finish_reason` 也无 `[DONE]` 就 EOF 时补一帧 `finish_reason=length`（responses → `incomplete`、messages → `max_tokens`）；error 帧本身就是终态，不再在其后补「截断」。
+- **纯 usage 帧**：`choices:[]` 的收尾 usage 帧补一个空 delta choice，严格客户端（Google Antigravity 等）不再报 `no choices in chunk`。
+- **首帧前请求错误**：入站不是合法 JSON 直接本地 400（不再转发给上游换回 11101）；省略 `model` 时回落上游 `auto` 路由。
+
+### 上游客户端指纹
+
+出站 UA / `X-IDE-Version` 按 realm 取内置默认：**CN 5.11.3（CLI 2.176.0）/ global 5.11.7（CLI 2.176.0）**，可用 `upstream.client_version` / `cli_version` 覆盖。国内版额外发 `X-Client-Version` / `X-Client-Platform: windows` / `X-Client-Product: WorkBuddy`（5.11.3 桌面端的共享 HTTP 层行为）；国际分发包没有这层注入，一个都不发——套用等于加官方不存在的指纹。面板「添加账号」的授权链接补 `version` 与（CN）`loginSessionId`。
 
 ### 选号策略
 

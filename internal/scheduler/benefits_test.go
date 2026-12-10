@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -40,8 +41,10 @@ func TestClaimBenefitsStatusGate(t *testing.T) {
 			atomic.AddInt64(&giftClaims, 1)
 			_, _ = w.Write([]byte(`{"code":0,"data":{"credit":1500}}`))
 		case "/billing/meter/compensation-status":
-			// 有待领 → 要领
-			_, _ = w.Write([]byte(`{"code":0,"data":{"active":true,"claimed":false,"credit_num":500,"end_time":"2026-12-31 23:59:59"}}`))
+			// 有待领 → 要领。截止时间必须相对 now 生成：写死日期会在到期后变成
+			// 时间炸弹（Pending() 判过期，领取请求不再发出）。
+			end := time.Now().AddDate(0, 1, 0).Format("2006-01-02 15:04:05")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"active":true,"claimed":false,"credit_num":500,"end_time":"` + end + `"}}`))
 		case "/billing/meter/claim-compensation":
 			atomic.AddInt64(&compClaims, 1)
 			_, _ = w.Write([]byte(`{"code":0,"data":{"credit":500}}`))

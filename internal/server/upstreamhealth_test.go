@@ -62,8 +62,8 @@ func TestUpstreamHealthIgnoresInterrupted(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		h.record(499, reqlog.OutcomeInterrupted, 0, false)
 	}
-	if len(h.samples) != 0 {
-		t.Fatalf("499 不该进样本，实际 %d 条", len(h.samples))
+	if n := h.totalSamples(); n != 0 {
+		t.Fatalf("499 不该进样本，实际 %d 条", n)
 	}
 	if !h.lastWarn.IsZero() {
 		t.Fatal("499 不该触发告警")
@@ -125,10 +125,8 @@ func TestUpstreamHealthWindowSlides(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		h.record(200, reqlog.OutcomeSuccess, 2*time.Second, false)
 	}
-	for _, s := range h.samples {
-		if s.ttfb >= upHealthSlowTTFB {
-			t.Fatalf("窗口外的慢样本未被裁掉: %+v", s)
-		}
+	if _, slow, _, _ := h.windowLocked(h.clock().UnixNano() / int64(upHealthBucket)); slow != 0 {
+		t.Fatalf("窗口外的慢样本未被裁掉: slow=%d", slow)
 	}
 }
 
@@ -143,4 +141,15 @@ func TestUpstreamHealthIgnoresLocal503(t *testing.T) {
 	if !h.lastWarn.IsZero() {
 		t.Fatalf("本地 503 不应告警：%s", h.summary())
 	}
+}
+
+// totalSamples 当前所有桶的样本总数（测试用）。
+func (u *upHealth) totalSamples() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	n := 0
+	for _, b := range u.buckets {
+		n += b.total
+	}
+	return n
 }

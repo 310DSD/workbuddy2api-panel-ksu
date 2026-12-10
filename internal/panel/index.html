@@ -1203,6 +1203,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                   <option value="sequential">顺序耗尽（用完一个再下一个）</option>
                 </select>
                 <span class="hint">只决定「同样合格的候选里选哪个」；健康/冷却/在途/积分保底全部先于它生效</span></label>
+              <label class="fld"><span class="lb">风控连坐暂停</span>
+                <button class="xs" type="button" id="btnRestrictRelease">立即解除</button>
+                <span class="hint">11140 账号限制连坐触发该域暂停时，人工确认「这一波过去了」可立即解除并清零退避倍数</span></label>
               <label class="fld"><span class="lb">快过期路由窗口</span>
                 <input name="expiring_soon" placeholder="168h">
                 <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>

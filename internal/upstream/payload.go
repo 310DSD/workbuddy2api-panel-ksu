@@ -7,6 +7,7 @@ package upstream
 import (
 	"encoding/json"
 	"log"
+	"regexp"
 	"strings"
 )
 
@@ -85,14 +86,16 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	//     reasoning_content 的话它们的多轮一致性校验会挂。
 	// 位置必须在 repack/cleanup 之后：那两步会把字符串 content 挪到别的消息上，
 	// 先补位再挪动等于漏掉被挪过去的那一段。
-	if msgs, ok := obj["messages"].([]any); ok {
-		guardEmptyTextParts(msgs)
-	}
 	mirrorUpstreamReasoning(obj)
 	if sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
 		}
+	}
+	// 空 text 段补位必须在 sanitize **之后**：净化会把「只含指纹」的 text 段洗成空串，
+	// 先补位等于漏掉这些段，上游照样 400/11151。
+	if msgs, ok := obj["messages"].([]any); ok {
+		guardEmptyTextParts(msgs)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
@@ -422,14 +425,44 @@ func normalizeToolPatterns(obj map[string]any) {
 	}
 }
 
+// reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
+var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
+
+// re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
+// 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
+func re2Pattern(p string) (string, bool) {
+	if !strings.Contains(p, `\u`) {
+		return p, true
+	}
+	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
+		return `\x{` + strings.Trim(m[2:], "{}") + `}`
+	})
+	if _, err := regexp.Compile(q); err != nil {
+		return "", false
+	}
+	return q, true
+}
+
 // unescapePatternLiteralEscapes 递归改写 schema 树里 pattern 值与 patternProperties
 // 键中的 `\_` → `_`（patternProperties 的键也是正则；map 键不可原地改，命中时重建
 // 该层）。
 func unescapePatternLiteralEscapes(node any) {
 	switch n := node.(type) {
 	case map[string]any:
-		if p, ok := n["pattern"].(string); ok && strings.Contains(p, `\_`) {
-			n["pattern"] = strings.ReplaceAll(p, `\_`, `_`)
+		if p, ok := n["pattern"].(string); ok {
+			// `\_`（JS 正则里非法、上游 RE2 也不认）：去掉反斜杠；
+			// `\uXXXX` / `\u{XXXX}`（JS 合法、RE2 没有）：换成 \x{XXXX}。
+			// 上游按 RE2 解析，残留 \u 会让 11129「tools 不合规」否掉整包工具。
+			// 译完仍编不过（混了别的 RE2 不认的语法）就丢掉这个 pattern：丢它只是
+			// 放宽一条本地正则，留着等于让整包工具被上游否掉。
+			if strings.Contains(p, `\_`) {
+				p = strings.ReplaceAll(p, `\_`, `_`)
+			}
+			if fixed, compiled := re2Pattern(p); compiled {
+				n["pattern"] = fixed
+			} else {
+				delete(n, "pattern")
+			}
 		}
 		if props, ok := n["patternProperties"].(map[string]any); ok {
 			rebuilt := false

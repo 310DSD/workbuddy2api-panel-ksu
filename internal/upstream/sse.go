@@ -522,6 +522,14 @@ func normalizeFrame(obj map[string]any) map[string]any {
 			}
 			nchs = append(nchs, nc)
 		}
+		if len(nchs) == 0 {
+			// 空 choices 帧（上游的纯 usage 帧 / 解析不出 choice 的空壳）按规范合法，
+			// 但严格客户端（Google Antigravity 等）见到 "choices":[] 就整轮报
+			// "no choices in chunk" 判失败。补一个空 delta 的 choice：信息量等价，
+			// 宽松与严格两种解析器都收。刻意不带 finish_reason——空值也像个终态，
+			// 按该字段数收尾的客户端/日志会把它当第二个收尾。
+			nchs = append(nchs, map[string]any{"index": 0, "delta": map[string]any{}})
+		}
 		out["choices"] = nchs
 	}
 	if rawUsage, ok := obj["usage"]; ok {
@@ -665,6 +673,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	zeroFinish := ""      // 最后一次见到的 finish_reason（零输出判据用）
 	finishSeen := false   // 是否已向客户端写出过 finish_reason（截断兜底判据）
 	zeroErrFrame := false // 是否见过上游 error 帧（有错误就交给既有错误路径）
+	// errorSent 本流已向客户端写出过 error 帧：error 帧本身就是终态，流尾不得再补
+	// 截断终态——客户端按最后一个终态判结果，「截断」会盖掉「失败」。
+	errorSent := false
 	direct := func(b []byte) error {
 		if _, werr := w.Write(b); werr != nil {
 			return werr
@@ -826,9 +837,27 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	// writeFrame 把 payload 按规范白名单重建后以 data: 帧写出并 flush。
 	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
-	writeFrame := func(payload string) (int, error) {
+	// 声明与赋值分开：粘帧拆分需要递归调用本帧处理。
+	var writeFrame func(string) (int, error)
+	writeFrame = func(payload string) (int, error) {
 		var obj map[string]any
 		if json.Unmarshal([]byte(payload), &obj) != nil {
+			// 粘帧（issue #197）：上游偶发把两个 chunk 塞进同一个 data 行，形如
+			// `data: {a} {b}`。原样透传会让客户端把整行当一个 JSON 解析，直接
+			// 失败在第二个对象上，整轮对话作废。拆成多个对象逐个走常规路径。
+			if parts := splitConcatenatedJSON(payload); len(parts) > 1 {
+				log.Printf("WARN: [upstream] data 帧内含 %d 个 JSON 对象（上游粘帧）→ 拆成独立帧透传，首个 %.120q",
+					len(parts), truncate(parts[0], 120))
+				n := 0
+				for _, part := range parts {
+					c, werr := writeFrame(part)
+					if werr != nil {
+						return n, werr
+					}
+					n += c
+				}
+				return n, nil
+			}
 			// 非 JSON 帧：原样降级写出，不计数（与修复前一致）。
 			// 守卫下按「有内容」处理（宁可多提交一次，也不吞掉上游真实字节）。
 			if o.zeroGuard && !committed {
@@ -836,6 +865,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				if werr := commit(); werr != nil {
 					return 0, werr
 				}
+			}
+			if looksLikeJSON(payload) {
+				log.Printf("WARN: [upstream] data 帧不是合法 JSON → 原样透传 %.160q", truncate(payload, 160))
 			}
 			if werr := writeSSE(payload); werr != nil {
 				return 0, werr
@@ -872,6 +904,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
 		if _, hasErr := obj["error"]; hasErr {
+			errorSent = true
 			// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
 			if o.onErrorFrame != nil {
 				o.onErrorFrame(payload)
@@ -958,7 +991,7 @@ readLoop:
 	// Agent 侧表现就是「说到一半停了、也不报错」。这里补一帧截断终态，让三端各自
 	// 映射成「被截断」而不是「成功」。只在本层一个终态都没发过时补（否则两个
 	// finish_reason，后一个会洗掉前一个）。
-	if !upstreamDone && !finishSeen && !toolFinishSent && validFrames > 0 {
+	if !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
 		log.Printf("WARN: [upstream] stream 上游未给终态就结束（无 finish_reason、无 data: [DONE]，%d 个有效帧）→ 按截断收尾", validFrames)
 		if werr := writeChunk(finishOnlyFrame(map[string]any{}, TruncationFinishReason), ""); werr != nil {
 			return werr

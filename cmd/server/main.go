@@ -264,6 +264,9 @@ func main() {
 		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
 	}
 
+	// 面板「解除风控连坐暂停」按钮要回调 Handler（Handler 在面板之后构造），
+	// 用闭包捕获变量；未构造完成时返回 nil（面板按钮此时也还没人点得到）。
+	var handlerRef *server.Handler
 	pn := panel.New(panel.Config{
 		Pool:        p,
 		Usage:       rec,
@@ -285,6 +288,12 @@ func main() {
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
 			return saveConfig(raw, *cfgPath, live, p, up, sch)
+		},
+		ReleaseRestriction: func() map[string]string {
+			if handlerRef == nil {
+				return nil
+			}
+			return handlerRef.ReleaseRestriction()
 		},
 	})
 	// 面板运行日志按天落盘（logging.panel_log_*）：内存环每频道仅 500 条，
@@ -331,6 +340,7 @@ func main() {
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
 		RestrictionHold: cfg.RestrictionHoldDur,
 	})
+	handlerRef = h
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

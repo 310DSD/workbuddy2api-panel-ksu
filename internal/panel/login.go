@@ -11,11 +11,13 @@ package panel
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -24,9 +26,14 @@ import (
 )
 
 const (
-	upstreamBaseCN      = "https://copilot.tencent.com"
-	upstreamBaseGlobal  = "https://www.workbuddy.ai"
-	clientUA            = "CLI/2.63.2 CodeBuddy/2.63.2"
+	upstreamBaseCN     = "https://copilot.tencent.com"
+	upstreamBaseGlobal = "https://www.workbuddy.ai"
+	// clientUA 设备授权链路的 CLI 家族 UA，版本跟官方内置 CLI（2.176.0）。
+	clientUA = "CLI/2.176.0 CodeBuddy/2.176.0"
+	// loginVersionCN / loginVersionGlobal 授权链接的 version 参数（官方写自己的包版本）。
+	// CN 授权页会把它转给 console/auth/risk-context 并编进回调地址——不是装饰。
+	loginVersionCN      = "5.11.3"
+	loginVersionGlobal  = "5.11.7"
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
 )
@@ -113,6 +120,41 @@ func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json
 	return env.Data, resp.StatusCode, nil
 }
 
+// decorateAuthURL 按官方客户端行为补齐授权链接参数：
+//
+//	version=<包版本>        两个 realm 都补；
+//	loginSessionId=<uuid>   仅 CN（官方只对 platform=workbuddy 追加）。
+func decorateAuthURL(raw, realm string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw, err
+	}
+	q := u.Query()
+	ver := loginVersionCN
+	if realm == "global" {
+		ver = loginVersionGlobal
+	}
+	if q.Get("version") == "" {
+		q.Set("version", ver)
+	}
+	if realm != "global" && q.Get("loginSessionId") == "" {
+		q.Set("loginSessionId", newLoginSessionID())
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// newLoginSessionID 生成 uuid v4（官方同样只是透传，不是服务端凭证）。
+func newLoginSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 // loginStart 发起设备授权：POST auth/state 拿授权 URL。
 // body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +182,12 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
 		writeErr(w, http.StatusBadGateway, "auth state: missing state or authUrl")
 		return
+	}
+	// 授权链接补 version（官方写自己的包版本；CN 还会读 loginSessionId）。
+	// 两者都是官方客户端从 URL 读的透传值，不是服务端凭证；缺失会让风险上下文
+	// 少一段判据（实测 risk-context 会带上它们）。
+	if decorated, derr := decorateAuthURL(st.AuthURL, realm); derr == nil {
+		st.AuthURL = decorated
 	}
 	p.loginMu.Lock()
 	// 顺手回收过期会话，防"开弹窗走开"的 state 滞留。

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -569,16 +570,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
-	// 11140 风控连坐暂停（restrict.go）：同一窗口里已经有多个账号被上游判「异常行为」，
-	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
-	if d := h.restrict.remaining(); d > 0 {
-		secs := int(d.Seconds() + 0.999)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
-			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
-			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
-		return
-	}
 	// 入站请求体安全上限（server.max_payload_bytes，默认 64 MiB）：不是大请求预拦截，
 	// 只挡「大到能把进程读死」的上传（手机 2GB 内存尤其重要）。超限先排空有限字节
 	// 再回 413，避免 net/http 直接关连接、客户端只看到 connection reset。
@@ -587,11 +578,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.writeBodyError(w, berr, false)
 		return
 	}
+	// 入站必须是 JSON。上游对畸形体只回「invalid character ...」+ code 11101，
+	// 从这句话看不出是谁把 body 发坏的；这里提前拦住，并把开头片段回给客户端。
+	if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
+		return
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	if strings.TrimSpace(peek.Model) == "" {
+		// OpenAI 兼容客户端在只配一个模型时经常省略 model：回落上游 "auto" 路由，
+		// 而不是把空 model 转发出去换回 400 model_unavailable。
+		peek.Model = "auto"
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			obj["model"] = "auto"
+			if nb, merr := json.Marshal(obj); merr == nil {
+				body = nb
+			}
+		}
+	}
 
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
@@ -604,6 +614,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel := resolveModel(peek.Model)
+	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
+	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
+	if d := h.restrict.remaining(realm); d > 0 {
+		secs := int(d.Seconds() + 0.999)
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140) in this realm; dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+		st := newChatStat(time.Now(), body, peek.Stream)
+		st.status = http.StatusServiceUnavailable
+		st.outcome = reqlog.OutcomeHTTPError
+		st.done()
+		return
+	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
@@ -712,6 +736,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if stickyUID != "" && uid == stickyUID {
 			unbindSticky()
 		}
+	}
+	// failKeepBinding 供**请求级错误**（内容拦截 / prompt 超长 / 图片无效 / 参数错）使用：
+	// 只释放租约，**不解绑会话**。这些错误与账号无关（同一个 body 换任何号都会撞），
+	// 账号仍然健康、它的前缀缓存也还热着；一旦解绑，下一轮就会被分配到另一个号上，
+	// 十万~几十万 token 的前缀从头重算——用户看到的就是「报错一次之后缓存就一直不生效」。
+	failKeepBinding := func(uid string) {
+		releaseHeld()
 	}
 	// zeroOutputs 本轮里「上游收下请求却零输出」的尝试次数（见 upstream.errZeroOutput）。
 	// 它不罚账号、只换号重发；全池都撞时用它区分终局错误（502 zero_output_length），
@@ -998,13 +1029,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
-			// 11140 账号风控限制（中文「账号存在异常行为，已被限制使用」/ unusual activity）：
-			// 上游判的是设备/出口而不是单个账号，换号等于把下一个号也送进去（实测一次
-			// 任务 7 个号全封）。就地停手 + 禁用该号 + 喂全池暂停判定。
-			if upstream.IsRestricted(string(respBody)) {
-				h.cfg.Pool.Disable(acct.UID, "account restricted by upstream (11140 unusual activity); appeal in WorkBuddy")
-				h.restrict.note(acct.UID, h.cfg.RestrictionHold)
+			// 11140 账号风控限制（"request illegal" 授权风控 / 「账号存在异常行为，已被限制使用」
+			// / unusual activity）：上游判的是设备/出口而不是单个账号，换号等于把下一个号也
+			// 送进去（实测一次任务 7 个号全封）。就地停手 + 禁用该号 + 喂所属域的暂停判定。
+			// 判据必须 code 11140 + 账号专属文案：同一句 "request illegal" 也出现在 11-128
+			// 渠道校验（请求级、可自愈）上，按文案判会让一次请求级拦截停掉整个轮转。
+			if kind == upstream.ErrAccountFault && upstream.IsAccountRestriction(string(respBody)) {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
+				h.restrict.note(acct.Realm(), acct.UID, h.cfg.RestrictionHold, h.realmHealthy(acct.Realm()))
 				writeOpenAIErrorHint(w, http.StatusForbidden, "account_restricted",
 					"upstream restricted this account for unusual activity; do not rotate accounts or retry in a loop",
 					"request a review/appeal in WorkBuddy; retrying with other accounts during a restriction wave gets more of them banned")
@@ -1032,7 +1065,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// error-passthrough：message 装上游 body 原文（code/msg/requestId 原样），
 				// 不再改写成网关固定文案——客户端必须看到真实错误才能排查。
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				fail(acct.UID)
+				failKeepBinding(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
 					// 空 body 兜底：无上游原文可透传，保留可读分类文案（不编造原文）。
@@ -1052,7 +1085,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 的错误信息，客户端必须看到，禁止固定词覆盖）。
 			if kind == upstream.ErrPromptTooLong {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				fail(acct.UID)
+				failKeepBinding(acct.UID)
 				writeOpenAIErrorHint(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)),
 					h.hintOf(upstream.ErrPromptTooLong, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
@@ -1063,7 +1096,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 同一 body 换账号仍是同样的解析结果，轮转只会放大无效请求。
 			if kind == upstream.ErrImageInvalid {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				fail(acct.UID)
+				failKeepBinding(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
 					msg = "image request was rejected by upstream"
@@ -1088,7 +1121,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					code, fallback = "empty_content", "a message in the request history has empty content"
 				}
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				fail(acct.UID)
+				failKeepBinding(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
 					msg = fallback
@@ -1169,6 +1202,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+				h.noteRestriction(acct, kind, errFrame)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
@@ -1196,14 +1230,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			case sErr != nil:
-				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
-				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
-				st.outcome = reqlog.OutcomeInterrupted
-				h.cfg.Pool.NoteSuccess(acct.UID)
-				h.cfg.Pool.NoteEgressSuccess(egressKey(acct))
-				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				if bindKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(bindKey, acct.UID)
+				if r.Context().Err() != nil {
+					// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功，
+					// 请求日志归为 Interrupted（人已走，未完成）。
+					st.outcome = reqlog.OutcomeInterrupted
+					h.cfg.Pool.NoteSuccess(acct.UID)
+					h.cfg.Pool.NoteEgressSuccess(egressKey(acct))
+					h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+					if bindKey != "" && h.cfg.Session != nil {
+						h.cfg.Session.Bind(bindKey, acct.UID)
+					}
+				} else {
+					// 客户端还在，是上游/链路把流弄断了：记 502 观测而不是「客户端中断」。
+					// 不罚账号：中途断流无法可靠归因，一次抖动不该把整池拖进降权。
+					st.status = http.StatusBadGateway
+					st.outcome = reqlog.OutcomeStreamError
+					log.Printf("WARN: [server] stream acct=%s model=%s: upstream stream broke after 200: %v",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
 				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
@@ -1347,6 +1390,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusServiceUnavailable
 	code := "no_healthy_account"
 	msg := "all accounts are temporarily unavailable, please retry later"
+	// 全池在途占满（issue #316）：号是好的，只是每个号都跑满了 max_in_flight。
+	// 503 会被标准客户端当服务端故障重试，把槽位压得更满；改 429 + Retry-After，
+	// 客户端照头退避而不是盲目重试。
+	if lastErr == nil && h.cfg.Pool != nil && h.cfg.Pool.OnlyInFlightFull(realm) {
+		status = http.StatusTooManyRequests
+		code = "pool_busy"
+		msg = "all accounts are busy with in-flight requests; retry after a short wait"
+	}
 	// 上游超时：轮转已在传输层分支止损（见 isUpstreamTimeout），这里给一条**能区分**
 	// 的文案，别混进"没有可用账号"——两者的排查方向完全不同。
 	if errors.Is(lastErr, errUpstreamTimeout) {
@@ -1367,6 +1418,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// gateway_hint（末端透传）：上游错误按 Kind + 原文 + 请求形态判定；本地调度类
 	// 错误（无上游原文）固定 no_healthy_account hint。
 	hint := upstream.NoHealthyAccountHint()
+	if code == "pool_busy" {
+		hint = "pool_busy: every account in this realm is at max in-flight (pool.max_in_flight); the accounts themselves are fine — retry after a short wait"
+		w.Header().Set("Retry-After", "5")
+	}
 	if errors.Is(lastErr, errEgressDown) {
 		hint = "network_egress: the direct egress to upstream failed repeatedly (dial/TLS/reset). " +
 			"Check the phone's network/DNS/proxy, then retry; the gateway deliberately did not penalize any account."
@@ -1390,12 +1445,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
 		case upstream.ErrUpstreamBusy:
 			hint = "upstream_busy: model provider queue/overload; wait for Retry-After and retry — switching accounts does not help (same provider)"
+			if upstream.IsProviderOverloaded(ue.Msg) {
+				hint = "the upstream model provider is temporarily overloaded (not an account problem); retry after the Retry-After delay or switch to another model"
+			}
 			// 模型供应商/排队容量：429 + Retry-After（上游明示优先，缺省 5s）。
 			// 用 429 而不是 503：503 会让 Codex/WorkBuddy 直接中断任务，429 是
 			// 标准的「稍后重试」语义，客户端会按 Retry-After 退避。
 			status = http.StatusTooManyRequests
 			code = "upstream_busy"
 			msg = "upstream model provider is busy (queue full / temporarily unavailable); retry after the indicated delay"
+			if upstream.IsProviderOverloaded(ue.Msg) {
+				msg = "upstream model provider is temporarily overloaded (not an account problem); retry after the indicated delay or switch to another model"
+			}
 			if ue.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(int(ue.RetryAfter.Seconds()+0.5)))
 			} else {
@@ -1673,24 +1734,19 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, notFoundCooldown, "upstream 404")
 	case upstream.ErrAccountFault:
-		// 11140 的中文风控文书（"账号存在异常行为，已被限制使用" / "unusual activity"）：
-		// 与英文 request illegal 同判据、同处置——禁用该号 + 喂全池暂停判定。
-		// 非流式路径在 handler 的 status>=400 分支已先行拦截；这里覆盖流中 error 帧。
-		if upstream.IsRestricted(body) {
-			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 unusual activity); appeal in WorkBuddy")
-			h.restrict.note(uid, h.cfg.RestrictionHold)
+		// 11140 账号限制（"request illegal" / 「账号存在异常行为」/ unusual activity）：
+		// 两种形态都要求 code 11140（见 upstream.IsAccountRestriction），禁用该号；
+		// 连坐计数由调用方随后调 noteRestriction 统一记账（HTTP 与 error 帧两条路径同口径）。
+		if upstream.IsAccountRestriction(body) {
+			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 account restriction); appeal in WorkBuddy")
 			return
 		}
-		// 账号级授权/配额故障按 msg 分野（口径与 Classify 的 accountFaultMarkers 一致）：
-		//   - "request illegal"（code 11140）→ 账号级**授权封禁**：硬禁用（Disable）。
-		//   - 14017（trial not activated）→ register 未完成，补完 register 后可能自愈，
-		//     **保持软冷却**（禁用会让用户补完 register 后仍无法用）。
-		// 大小写不敏感（与 Classify 的 marker 匹配同口径）。
-		if strings.Contains(strings.ToLower(body), "request illegal") {
-			h.cfg.Pool.Disable(uid, "account banned by upstream (11140 request illegal), re-login required")
-			return
-		}
-		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
+		// 14017（trial not activated）：register 未完成，补完 register 后可能自愈，
+		// **保持软冷却**（禁用会让用户补完 register 后仍无法用）。
+		// 注意：不再按 "request illegal" 文案直接禁用——同一句也出现在 11-128 渠道校验
+		// （请求级、可自愈）上；11140 的两种账号限制形态已在上面的 IsAccountRestriction
+		// 分支处理，其余按软冷却。
+		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault")
 	case upstream.ErrUpstreamBusy:
 		// 通道级容量现象，不是账号问题：零动作（调用方已 releaseHeld + break）。
 	case upstream.ErrServer:

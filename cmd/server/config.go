@@ -144,11 +144,12 @@ type Config struct {
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
-		// RestrictionHoldSeconds 11140 风控连坐的全池暂停时长（秒），缺省 1800。
+		// RestrictionHoldSeconds 11140 风控连坐的暂停时长**上限**（秒），缺省 1800。
 		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
-		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
-		// 内出现 2 个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
-		// 显式 0（或负）= 关掉全池暂停，只保留「命中即停手」。
+		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一域、同一
+		// 15 分钟窗内达到阈值（可用号数/10，下限 2）个不同账号被限制时，暂停该域
+		// 派发：首次 30 秒，连续触发按 2 倍退避，封顶本值（期间 503 + Retry-After）。
+		// 显式 0（或负）= 关掉暂停，只保留「命中即停手」。
 		RestrictionHoldSeconds *int `json:"restriction_hold_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。

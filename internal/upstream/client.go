@@ -357,6 +357,12 @@ var retryAfterHeaderCandidates = []string{"Retry-After", "Retry-After-Ms", "X-Ra
 // 与 pool 的 softRateMax 默认 2h 同量级。
 const retryAfterSanity = 2 * time.Hour
 
+// IsProviderOverloaded 报告 body 是否为 11134「模型供应商暂时不可用」。它与 6020/6021
+// 同归 ErrUpstreamBusy，但成因是供应商过载而不是排队：给客户端的文案要区分（「队列满」
+// 会把人引去查排队），且供应商过载时「换个模型」是有效出路，排队时不是。
+// 只认结构化 code，文案单独出现仍是普通 5xx。
+func IsProviderOverloaded(body string) bool { return hasBusinessCode(body, "11134") }
+
 // parseBusyRetryAfter 从排队/容量信封的 body 抽上游明示的重试等待（整数秒，
 // 超 600s 按异常值封顶）。两种形态：6020/6021 的 data.retry_after；11134 的
 // retry_policy.retry_after。头侧 Retry-After 仍优先（ParseRetryAfter 先跑）。
@@ -556,7 +562,7 @@ func Classify(status int, body string) ErrKind {
 	// 健康无关（实测跨多个不同账号同时出现）。必须判在 429/5xx 兜底之前，否则会
 	// 被当成软限流/上游故障，把整片健康号打进冷却。只认结构化业务码：msg 是 i18n
 	// 键或英文长文，按文案判会误伤。
-	if hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021") || hasBusinessCode(body, "11134") {
+	if hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021") || IsProviderOverloaded(body) {
 		return ErrUpstreamBusy
 	}
 	// 14018 是明确的账号积分耗尽业务码。它必须先于通用 429 兜底，否则会被误判为
@@ -644,6 +650,13 @@ func Classify(status int, body string) ErrKind {
 		if strings.Contains(body, badParamsMarkerMsg) || strings.Contains(body, badParamsMarkerCode) {
 			return ErrBadParams
 		}
+		// 11129「工具定义不合规」/ 11152「工具名不合规或重名」：错在客户端声明的 tools
+		// （schema 关键字类型不符、顶层 $ref、工具名带点/冒号/斜杠/CJK、重名），换任何
+		// 账号都是同一处拒绝。落到 ErrClient 会喂连败、轮转全池、末端 503
+		// no_healthy_account——把一个确定性请求错误伪装成账号故障。
+		if hasBusinessCode(body, "11129") || hasBusinessCode(body, "11152") {
+			return ErrBadParams
+		}
 		return ErrClient
 	}
 	// HTTP 200 但业务 code 非 0 且含余额关键词的情况已被上面 hardMarkers 捕获。
@@ -702,10 +715,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 5.5.4 分发包）。
+	// 空 = 按 realm 取内置默认（CN 5.11.3 / global 5.11.7）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（官方内置 CLI 2.137.1）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 按 realm 取内置默认（2.176.0）。
 	CliVersion string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
